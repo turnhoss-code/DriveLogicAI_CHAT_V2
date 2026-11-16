@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
-import { Activity, Gauge, Map as MapIcon, History, Play, Square, BrainCircuit, AlertTriangle, ChevronRight, Settings, X, Key, Wrench, AlertCircle, CreditCard, Sparkles } from 'lucide-react';
+import { Activity, Gauge, Map as MapIcon, History, Play, Square, BrainCircuit, AlertTriangle, ChevronRight, Settings, X, Key, Wrench, AlertCircle, CreditCard, Sparkles, WifiOff } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { OBDData, Trip, DamagePoint, TripEvent, SensorPoint, NavigationState, PostCommandActions } from './types';
 import { cn } from './lib/utils';
@@ -61,6 +61,22 @@ export default function App() {
   const chatAssistantRef = useRef<LiveChatAssistantHandle>(null);
   const [isChatbotOpen, setIsChatbotOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'obd' | 'damage' | 'gps' | 'maintenance' | 'subscription'>('obd');
+  const [isOffline, setIsOffline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? !navigator.onLine : false
+  );
+
+  useEffect(() => {
+    const updateOnlineStatus = () => {
+      setIsOffline(!navigator.onLine);
+    };
+    window.addEventListener('online', updateOnlineStatus);
+    window.addEventListener('offline', updateOnlineStatus);
+    updateOnlineStatus();
+    return () => {
+      window.removeEventListener('online', updateOnlineStatus);
+      window.removeEventListener('offline', updateOnlineStatus);
+    };
+  }, []);
   const [obdData, setObdData] = useState<OBDData>({
     rpm: 0,
     speed: 0,
@@ -879,12 +895,52 @@ export default function App() {
         detectedProtocol: 'Auto-Sensing Vehicle ECU Protocol (ATSP0)...',
       }));
 
-      const connectPromise = device.gatt.connect();
-      const timeoutPromise = new Promise<never>((_, reject) => 
-        setTimeout(() => reject(new Error("Connection timed out. Please move closer to the ELM327 adapter and try again.")), 10000)
-      );
-      
-      const server = await Promise.race([connectPromise, timeoutPromise]);
+      device.addEventListener('gattserverdisconnected', () => {
+        setConnectionStatus('disconnected');
+        setObdData(prev => ({
+          ...prev,
+          protocolStatus: 'idle',
+        }));
+      }, { once: true });
+
+      const connectGattWithRetry = async (maxAttempts = 2, timeoutMs = 15000): Promise<BluetoothRemoteGATTServer> => {
+        let lastError: unknown;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          if (attempt > 1) {
+            setObdData(prev => ({
+              ...prev,
+              detectedProtocol: `Retrying ELM327 BLE GATT connection (${attempt}/${maxAttempts})...`,
+            }));
+            try {
+              device.gatt?.disconnect();
+            } catch {
+              // Ignore disconnect errors prior to retry
+            }
+            await new Promise(resolve => setTimeout(resolve, 600));
+          }
+
+          let timeoutId: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const connectPromise = device.gatt!.connect();
+            const timeoutPromise = new Promise<never>((_, reject) => {
+              timeoutId = setTimeout(() => {
+                reject(new Error("Connection timed out. Please move closer to the ELM327 adapter and try again."));
+              }, timeoutMs);
+            });
+            const gattServer = await Promise.race([connectPromise, timeoutPromise]);
+            if (timeoutId !== undefined) clearTimeout(timeoutId);
+            return gattServer;
+          } catch (err) {
+            if (timeoutId !== undefined) clearTimeout(timeoutId);
+            lastError = err;
+          }
+        }
+        throw lastError instanceof Error
+          ? lastError
+          : new Error("Connection timed out. Please move closer to the ELM327 adapter and try again.");
+      };
+
+      const server = await connectGattWithRetry(2, 15000);
       const services = await server.getPrimaryServices();
       
       if (!services || services.length === 0) throw new Error("No compatible ELM327 OBD-II services found on this device.");
@@ -893,16 +949,21 @@ export default function App() {
       let notifyChar: BluetoothRemoteGATTCharacteristic | undefined;
 
       for (const service of services) {
-        const characteristics = await service.getCharacteristics();
-        for (const char of characteristics) {
-          if (!writeChar && (char.properties.write || char.properties.writeWithoutResponse)) {
-            writeChar = char;
+        try {
+          const characteristics = await service.getCharacteristics();
+          for (const char of characteristics) {
+            if (!writeChar && (char.properties.write || char.properties.writeWithoutResponse)) {
+              writeChar = char;
+            }
+            if (!notifyChar && (char.properties.notify || char.properties.indicate)) {
+              notifyChar = char;
+            }
           }
-          if (!notifyChar && (char.properties.notify || char.properties.indicate)) {
-            notifyChar = char;
-          }
+          if (writeChar && notifyChar) break;
+        } catch {
+          // Skip restricted/system GATT services that block characteristic reads
+          continue;
         }
-        if (writeChar && notifyChar) break;
       }
 
       if (!writeChar || !notifyChar) throw new Error("No suitable ELM327 UART characteristics found.");
@@ -919,7 +980,7 @@ export default function App() {
         protocolStatus: 'idle',
       }));
       const message = error instanceof Error ? error.message : "An unexpected Bluetooth error occurred.";
-      console.error("Bluetooth Error:", message);
+      console.warn("Bluetooth connection notice:", message);
       throw new Error(message);
     }
   };
@@ -1088,7 +1149,7 @@ export default function App() {
     } catch (error) {
       setConnectionStatus('disconnected');
       const message = error instanceof Error ? error.message : "An unexpected Serial error occurred.";
-      console.error("Serial Error:", message);
+      console.warn("Serial connection notice:", message);
       throw new Error(message);
     }
   };
@@ -1469,6 +1530,17 @@ export default function App() {
               <span className="px-1.5 py-0.2 rounded-full text-[8px] font-mono font-bold uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shrink-0">
                 Eclipse
               </span>
+              {isOffline && (
+                <span
+                  role="status"
+                  aria-live="polite"
+                  title="Network connection lost — operating in offline mode"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-mono font-extrabold uppercase tracking-wider bg-car-danger/20 text-car-danger border border-car-danger/50 glow-danger animate-pulse shrink-0"
+                >
+                  <WifiOff size={10} className="shrink-0 text-car-danger" />
+                  <span>OFFLINE</span>
+                </span>
+              )}
             </div>
             <p className="text-[9px] uppercase tracking-wider text-white/50 font-mono truncate">
               {vehicleModel || 'Advanced Vehicle Intelligence'}
@@ -1610,7 +1682,13 @@ export default function App() {
               />
             )}
             {activeTab === 'subscription' && (
-               <SubscriptionTab />
+               <SubscriptionTab
+                 vehicleModel={vehicleModel}
+                 onSelectVehicleModel={(model) => {
+                   setVehicleModel(model);
+                   localStorage.setItem('ztcd_vehicle_model', model);
+                 }}
+               />
             )}
           </motion.div>
         </AnimatePresence>

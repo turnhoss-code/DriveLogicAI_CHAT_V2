@@ -1,0 +1,15 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls",
+      "delegate_permission/common.get_login_creds"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.DriveLogicAI_chat",
+      "sha256_cert_fingerprints": [
+        "D3:D3:97:E3:E0:85:BF:07:46:E4:80:9B:AD:96:4F:A4:72:05:0E:80:0A:BA:B7:BB:D9:72:DC:8D:D6:AF:32:60"
+      ]
+    }
+  }
+]

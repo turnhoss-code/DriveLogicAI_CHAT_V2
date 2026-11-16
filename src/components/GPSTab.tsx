@@ -283,26 +283,38 @@ export default function GPSTab({ isRecording, trips, navigation, setNavigation, 
     
     recognition.onresult = (event: any) => {
       const current = event.resultIndex;
-      const transcript = event.results[current][0].transcript.toLowerCase();
-      
-      if (transcript.includes('hey drive logic') || transcript.includes('hey drivelogic')) {
+      const rawTranscript = String(event.results[current][0]?.transcript || '');
+      const wakeRegex = /\b(?:(?:hey|hi|hello|ok|okay|yo)[,.\s\-]+)?(?:drive|driver)[\s\-_.,]*logic\b/i;
+      const wakeMatch = rawTranscript.match(wakeRegex);
+
+      if (wakeMatch) {
         setIsAwake(true);
         if (awakeTimeoutRef.current) clearTimeout(awakeTimeoutRef.current);
         awakeTimeoutRef.current = setTimeout(() => setIsAwake(false), 8000);
 
-        let commandParts = transcript.split('hey drive logic');
-        if (commandParts.length === 1) {
-          commandParts = transcript.split('hey drivelogic');
+        const afterWake = rawTranscript
+          .slice((wakeMatch.index || 0) + wakeMatch[0].length)
+          .replace(/^[.,!?;:'"\-\s]+/, '')
+          .replace(/[.,!?;:'"\-\s]+$/, '')
+          .trim();
+
+        if (afterWake.length > 2) {
+          processCommand(afterWake);
+          window.dispatchEvent(new CustomEvent('drivelogic:wake', { detail: { command: afterWake } }));
+          setIsAwake(false);
+        } else {
+          // Trigger DriveLogic voice response ("Hi, I'm DriveLogic. How can I assist you?")
+          window.dispatchEvent(new CustomEvent('drivelogic:wake', { detail: { command: '' } }));
         }
-        const command = commandParts[commandParts.length - 1].trim();
-        
-        if (command) {
-          processCommand(command);
+      } else {
+        const cleanedCommand = rawTranscript
+          .replace(/^[.,!?;:'"\-\s]+/, '')
+          .replace(/[.,!?;:'"\-\s]+$/, '')
+          .trim();
+        if (cleanedCommand.length > 2) {
+          processCommand(cleanedCommand);
           setIsAwake(false);
         }
-      } else if (isAwake) {
-        processCommand(transcript);
-        setIsAwake(false);
       }
     };
     

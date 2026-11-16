@@ -14,10 +14,11 @@ android {
         minSdkVersion rootProject.ext.minSdkVersion
         // Target API level for which the app is designed and tested
         targetSdkVersion rootProject.ext.targetSdkVersion
-        // Internal version number used for app updates
-        versionCode 34
+        // Automated version code auto-incrementing for CI/CD & Play Store Internal Testing
+        def ciRunNumber = System.getenv("GITHUB_RUN_NUMBER") ?: System.getenv("BUILD_NUMBER")
+        versionCode ciRunNumber ? (34 + ciRunNumber.toInteger()) : 35
         // Public version string shown to users
-        versionName "2.33"
+        versionName ciRunNumber ? "2.${33 + ciRunNumber.toInteger()}" : "2.34"
 
         // Specifies the runner used for instrumented tests
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"

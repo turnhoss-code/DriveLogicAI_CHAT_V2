@@ -1,0 +1,60 @@
+https://drivelogicai-chat-v2-git-382453078467.northamerica-south1.run.app
+https://www.paypal.com/ncp/payment/VBSW2AM4KE8N2 
+https://drivelogicaiapp.com/sq/pay/subscription-1-month
+https://www.paypal.com/unifiedsettings/unified-profile/business
+Generating public/private rsa key pair.
+Enter passphrase (empty for no passphrase): 
+Enter same passphrase again: 
+Your identification has been saved in /home/turnhoss187/.ssh/google_compute_engine
+Your public key has been saved in /home/turnhoss187/.ssh/google_compute_engine.pub
+The key fingerprint is:
+SHA256:7YTNIrPkH0BOPnh2ykWYKkwysnBTV+9Kw1RjRdJdNI8 turnhoss187@cs-297237678545-ephemeral-h3j6
+The key's randomart image is:
++---[RSA 3072]----+
+|    . ... =+o. +o|
+|   . . o + o. ..o|
+|= +   = o .   E .|
+|oB . B + *       |
+|. o o @ S *      |
+|   . * @ *       |
+|      = o .      |
+|       . .       |
+|        .        |
++----[SHA256]-----+
+No OS Login profile found for user [turnhoss187@gmail.com] for project [gen-lang-client-0717758853]. Creating POSIX account.
+Enter passphrase for key '/home/turnhoss187/.ssh/google_compute_engine': 
+Project: gen-lang-client-0717758853
+Region: northamerica-south1
+Service: drivelogicai-chat-v2-git
+Revision: drivelogicai-chat-v2-git-00004-9ck
+Instance: 
+00e8a408bd38cdeb8623f73d6c0ff757bdcd6bd1a094a1d5f45d4d526f534eb88d0288095eec78b46374f3d22163d06cdc10269854c8eaa045c63a11c2160b80f7b2108833408660d4b4b2ae4247d5b7a0a6014ee453e0f526f55d44
+Container: placeholder-1
+Image: gcr.io/cloudrun/placeholder@sha256:5ffd84595ae99bc5a329952598448f6ba5b9e16a9aa9872d1cbed256f571713c
+
+The updated repository **`turnhoss-code/DriveLogicAI_CHAT_V2`** builds upon the original core application with an enhanced emphasis on real-time chat, cloud deployment, and automated Android CI/CD pipelines.
+
+DriveLogicAI
+Advanced vehicle intelligence platform featuring real-time voice chat commands for getting GPS dirrections, ELM327 BLE module [user sourced] OBD-II diagnostics, high-fidelity IMU sensor telemetry, and accurate AI-powered health analysis using Gemini. This also includes a database and dashboard widgets for monitoring engine performance and driver analytics in a single unified interface for seamless cross-platform integration. It also scrapes waze, crime radar, 911, weather and other relevant apps to provide real-time proactive traffic and safety alerts directly to the driver while maintaining high security standards through end-to-end encryption and user privacy. This system also prioritizes low-latency data updates and ensure offline functionality for areas with poor connectivity. Above all though, a hands-free environment using voice comands with Gemini 3.8 integration for a seamless, distraction-free user experience during operation allows users to get real-time updates on various road/weather conditions via natural speech output.
+
+-----
+
+### Core Features & Architecture Enhancements in `DriveLogicAI_CHAT_V2`
+
+1.  **Embedded AI Chat & Voice Assistant Interface (`ChatAssistant.tsx`)**
+    
+      - **Hybrid Speech Recognition:** Supports native mobile speech recognition (via `@capacitor-community/speech-recognition`) and web speech recognition with fallback to text input.
+      - **Voice Synthesis & Control:** Built-in text-to-speech feedback with instant voice muting/unmuting capabilities.
+      - **Context-Aware Intent Routing:** AI processes natural language queries to trigger actions across app tabs (`changeTab`), execute vehicle diagnostics (`diagnoseVehicle`), set GPS navigation routes (`setNavigation`), and manage audio playback (`controlMusic`).
+      - **Adaptive Mini-View & Overlays:** Supports both full-screen chat mode and a floating mini-view for uninterrupted HUD usage during driving.
+
+2.  **Automated Android CI/CD & Play Store Deployment**
+    
+      - **GitHub Actions Automation:** Continuous Integration workflow configured for automated linting, building, and deploying Android App Bundles (AAB) and APKs directly to Google Play Store releases (`com.DriveLogicAI_chat`).
+      - **Render Web Service Integration:** Pre-configured deployment pipeline for Render web service hosting.
+      - **Digital Asset Links & App Verification:** Native Deep Linking setup via `.json` SHA-256 fingerprint verification (`com.DriveLogicAI_chat`) to allow browser-to-app URL routing.
+
+3.  **Fleet & Multi-Vehicle Telemetry Management**
+    
+      - Expanded vehicle state handling supporting localized fleet views and multi-vehicle garage management.
+      - Enhanced UI components for live monitoring of DTC error codes, IMU sensor history, and route progress.

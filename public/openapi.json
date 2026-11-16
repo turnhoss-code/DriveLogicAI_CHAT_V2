@@ -1,0 +1,92 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "DriveLogic AI Backend & Mobile Automation API",
+    "version": "2.34.0",
+    "description": "OpenAPI 3.0 contract for DriveLogicAI_CHAT_V2 synchronizing Web, Cloud Run (northamerica-south1), and Capacitor Android (com.DriveLogicAI_chat) clients with Gemini 3.8 Live Eclipse Voice, OBD-II/IMU telemetry, Multi-Vehicle Fleet Management, and Multi-Rail Payments (Bitcoin BIP21/Lightning, PayPal, Square)."
+  },
+  "servers": [
+    {
+      "url": "https://drivelogicai-chat-v2-git-382453078467.northamerica-south1.run.app",
+      "description": "Google Cloud Run Production Service (northamerica-south1)"
+    },
+    {
+      "url": "http://localhost:3000",
+      "description": "Local Development Server"
+    }
+  ],
+  "paths": {
+    "/.well-known/assetlinks.json": {
+      "get": {
+        "operationId": "getDigitalAssetLinks",
+        "summary": "Android Digital Asset Links SHA-256 verification for com.DriveLogicAI_chat",
+        "responses": {
+          "200": { "description": "Digital Asset Links JSON array" }
+        }
+      }
+    },
+    "/api/v1/automation-status": {
+      "get": {
+        "operationId": "getAutomationStatus",
+        "summary": "Cloud Run revision, OpenAPI 3.0 contract status, Digital Asset Links, and Android CI/CD status",
+        "responses": {
+          "200": { "description": "Automation & infrastructure status" }
+        }
+      }
+    },
+    "/api/v1/startup-greeting": {
+      "post": {
+        "operationId": "postStartupGreeting",
+        "summary": "Gemini 3.8 Flash startup greeting with Eclipse (Kore) 24kHz PCM voice audio",
+        "responses": {
+          "200": { "description": "Greeting text and base64 PCM audio" }
+        }
+      }
+    },
+    "/api/v1/cmd": {
+      "post": {
+        "operationId": "postVoiceOrChatCommand",
+        "summary": "Process natural language voice/chat command with Google Search grounding, function calling, and Eclipse (Kore) TTS",
+        "responses": {
+          "200": { "description": "Assistant response, functionCalls, sources, and Eclipse audio" }
+        }
+      }
+    },
+    "/api/v1/diagnose": {
+      "post": {
+        "operationId": "postVehicleDiagnosis",
+        "summary": "Run comprehensive AI vehicle health & OBD-II diagnostic analysis",
+        "responses": {
+          "200": { "description": "Diagnostic report and web sources" }
+        }
+      }
+    },
+    "/api/v1/traffic-hazards": {
+      "post": {
+        "operationId": "postTrafficHazards",
+        "summary": "On-demand Waze, 911 CAD, Crime Radar, 511NY, and weather hazard scan",
+        "responses": {
+          "200": { "description": "Multi-source hazard feed and optional Eclipse verbal alert" }
+        }
+      }
+    },
+    "/api/v1/payments/bitcoin-invoice": {
+      "post": {
+        "operationId": "createBitcoinInvoice",
+        "summary": "Generate live BTC/USD on-chain BIP21 URI and Lightning Network BOLT11 invoice for subscriptions and tips",
+        "responses": {
+          "200": { "description": "Bitcoin invoice with BIP21 URI, Lightning invoice, sats amount, and live exchange rate" }
+        }
+      }
+    },
+    "/api/v1/payments/verify-bitcoin": {
+      "post": {
+        "operationId": "verifyBitcoinPayment",
+        "summary": "Verify Bitcoin on-chain transaction hash or Lightning payment preimage",
+        "responses": {
+          "200": { "description": "Payment verification status and confirmations" }
+        }
+      }
+    }
+  }
+}

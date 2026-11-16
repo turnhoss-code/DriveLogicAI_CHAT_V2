@@ -50,8 +50,8 @@ export interface LiveChatAssistantProps {
   onTabChange?: (tab: string) => void;
   onSetNavigation?: (from: string, to: string) => void;
   onDiagnose?: () => void;
-  onConnectOBD?: () => void;
-  onConnectSerial?: () => void;
+  onConnectOBD?: () => Promise<void> | void;
+  onConnectSerial?: () => Promise<void> | void;
   onToggleRecording?: (start: boolean) => void;
   onLogDamagePoint?: (severity: 'Minor' | 'Moderate' | 'Severe', label?: string) => void;
   onExecuteVoiceCommand?: (name: string, args: any) => string | void;
@@ -265,10 +265,18 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
     } else if (name === 'connectOBD') {
       onTabChangeRef.current && onTabChangeRef.current('obd');
       if (args.method === 'usb' && onConnectSerialRef.current) {
-        onConnectSerialRef.current();
+        Promise.resolve(onConnectSerialRef.current()).catch((err) => {
+          const msg = err instanceof Error ? err.message : 'Unable to connect USB OBD-II adapter.';
+          setActionNotification(msg);
+          setLiveTranscript(prev => [...prev, { id: `sys-${Date.now()}`, sender: 'system', text: msg, timestamp: Date.now() }]);
+        });
         actionDesc = actionDesc || "Connecting to OBD-II via USB Serial...";
       } else if (onConnectOBDRef.current) {
-        onConnectOBDRef.current();
+        Promise.resolve(onConnectOBDRef.current()).catch((err) => {
+          const msg = err instanceof Error ? err.message : 'Unable to connect ELM327 BLE adapter.';
+          setActionNotification(msg);
+          setLiveTranscript(prev => [...prev, { id: `sys-${Date.now()}`, sender: 'system', text: msg, timestamp: Date.now() }]);
+        });
         actionDesc = actionDesc || "Auto-detecting ELM327 BLE module & sensing vehicle protocol";
       }
     } else if (name === 'setNavigation') {
@@ -770,11 +778,49 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
     }
   }, [voiceVolume, executeToolCall]);
 
+  // Helper to match "Hey, DriveLogic." with any punctuation, spacing, or phonetic transcription variants
+  const parseWakeWordInput = useCallback((rawInput: string): { matched: boolean; afterWake: string } => {
+    const raw = String(rawInput || '').trim();
+    if (!raw) return { matched: false, afterWake: '' };
+
+    // Match variations like "hey, drive logic.", "hey drive-logic", "hi drivelogic", "okay drive logic", "hey driver logic"
+    const wakeRegex = /\b(?:(?:hey|hi|hello|ok|okay|yo)[,.\s\-]+)?(?:drive|driver)[\s\-_.,]*logic\b/i;
+    const match = raw.match(wakeRegex);
+    if (!match) {
+      return { matched: false, afterWake: '' };
+    }
+
+    const endIdx = (match.index || 0) + match[0].length;
+    const remainder = raw
+      .slice(endIdx)
+      .replace(/^[.,!?;:'"\-\s]+/, '')
+      .replace(/[.,!?;:'"\-\s]+$/, '')
+      .trim();
+
+    return { matched: true, afterWake: remainder };
+  }, []);
+
   // Start microphone streaming
   const startMic = async () => {
     try {
       setError(null);
       ensureOutputAudio();
+
+      // Immediately mark mic active and stop background wake-word recognizer so it never collides with active mic SpeechRecognition
+      isMicActiveRef.current = true;
+      setIsMicActive(true);
+      setActiveSpeechState('listening');
+
+      if (wakeWordRecRef.current) {
+        const oldWakeRec = wakeWordRecRef.current;
+        wakeWordRecRef.current = null;
+        try {
+          oldWakeRec.onend = null;
+          oldWakeRec.abort?.();
+          oldWakeRec.stop?.();
+        } catch {}
+        await new Promise((r) => setTimeout(r, 150));
+      }
 
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
         await connectLiveSession();
@@ -829,24 +875,23 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
             }
 
             const currentSpoken = (finalTranscript || interimTranscript).trim();
-            if (currentSpoken) {
+            if (currentSpoken && !finalTranscript.trim()) {
               setActiveSpeechState('listening');
               setLiveTranscript(prev => {
                 const last = prev[prev.length - 1];
-                if (last && last.sender === 'user') {
+                if (last && last.sender === 'user' && last.id === 'interim-voice') {
                   return [...prev.slice(0, -1), { ...last, text: currentSpoken }];
                 } else {
-                  return [...prev, { id: Math.random().toString(), sender: 'user', text: currentSpoken, timestamp: Date.now() }];
+                  return [...prev, { id: 'interim-voice', sender: 'user', text: currentSpoken, timestamp: Date.now() }];
                 }
               });
             }
 
             if (finalTranscript.trim()) {
               const textToSend = finalTranscript.trim();
-              if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-                setActiveSpeechState('thinking');
-                wsRef.current.send(JSON.stringify({ text: textToSend, useSearch: true }));
-              }
+              // Remove interim placeholder before sending final turn
+              setLiveTranscript(prev => prev.filter(m => m.id !== 'interim-voice'));
+              handleSendTextRef.current(textToSend);
             }
           };
 
@@ -857,8 +902,12 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
           };
 
           rec.onend = () => {
-            if (isMicActiveRef.current) {
-              try { rec.start(); } catch {}
+            if (isMicActiveRef.current && speechRecRef.current === rec) {
+              setTimeout(() => {
+                if (isMicActiveRef.current && speechRecRef.current === rec) {
+                  try { rec.start(); } catch {}
+                }
+              }, 150);
             }
           };
 
@@ -875,6 +924,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
     } catch (err: any) {
       console.warn("Microphone access denied:", err.message);
       setError("Microphone permission denied. You can continue real-time chat via text.");
+      isMicActiveRef.current = false;
       setIsMicActive(false);
       setActiveSpeechState('idle');
     }
@@ -882,14 +932,17 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
 
   // Stop microphone streaming
   const stopMic = () => {
+    isMicActiveRef.current = false;
     setIsMicActive(false);
     setActiveSpeechState(activeSpeechState === 'speaking' ? 'speaking' : 'idle');
 
     if (speechRecRef.current) {
-      try {
-        speechRecRef.current.stop();
-      } catch {}
+      const oldRec = speechRecRef.current;
       speechRecRef.current = null;
+      try {
+        oldRec.onend = null;
+        oldRec.stop();
+      } catch {}
     }
 
     if (streamRef.current) {
@@ -928,22 +981,120 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
     }
   };
 
+  // Speak DriveLogic greeting helper using Gemini 3.8 Flash + Eclipse Neural Female Voice (Kore)
+  const speakGreeting = useCallback(async (appendTranscript = false) => {
+    let greetingText = DRIVE_LOGIC_GREETING;
+    let preRenderedAudio: string | null = null;
+
+    try {
+      let customApiKey: string | undefined;
+      try {
+        const storedKey = localStorage.getItem('ztcd_gemini_api_key');
+        if (storedKey && storedKey.trim()) customApiKey = storedKey.trim();
+      } catch {}
+
+      const res = await fetch('/api/v1/startup-greeting', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(customApiKey ? { 'x-gemini-api-key': customApiKey } : {}),
+        },
+        body: JSON.stringify({ vehicleModel: vehicleModelRef.current }),
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.text && String(data.text).trim()) {
+          greetingText = String(data.text).trim();
+        }
+        if (data?.audio) {
+          preRenderedAudio = data.audio;
+        }
+      }
+    } catch {
+      // Fallback to default greeting text if network request fails
+    }
+
+    if (appendTranscript) {
+      setLiveTranscript(prev => {
+        const last = prev[prev.length - 1];
+        if (last && last.text === greetingText && last.sender === 'ai') return prev;
+        return [...prev, { id: Math.random().toString(), sender: 'ai', text: greetingText, timestamp: Date.now() }];
+      });
+    } else {
+      // Ensure startup greeting is visible at the top of the transcript
+      setLiveTranscript(prev => {
+        if (prev.length === 0) {
+          return [{ id: 'init-greeting', sender: 'ai', text: greetingText, timestamp: Date.now() }];
+        }
+        return prev;
+      });
+    }
+
+    if (voiceVolume !== 'mute' && typeof window !== 'undefined') {
+      try {
+        setActiveSpeechState('speaking');
+        ensureOutputAudio();
+        if (preRenderedAudio && outputAudioCtxRef.current && outputAnalyserRef.current) {
+          playAudioChunk(
+            outputAudioCtxRef.current,
+            preRenderedAudio,
+            outputAnalyserRef.current,
+            () => setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle')
+          );
+        } else if (outputAudioCtxRef.current && outputAnalyserRef.current) {
+          await speakWithEclipseTTS(
+            greetingText,
+            outputAudioCtxRef.current,
+            outputAnalyserRef.current,
+            () => setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle')
+          );
+        } else {
+          setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
+        }
+      } catch {
+        setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
+      }
+    }
+  }, [voiceVolume]);
+
   // Send text message (with Eclipse natural female voice reply, Google Search grounding & tool calls)
   const handleSendText = async (textToSend: string) => {
-    const trimmed = textToSend.trim();
-    if (!trimmed) return;
+    const rawTrimmed = textToSend.trim();
+    if (!rawTrimmed) return;
 
     setTextInput('');
     setError(null);
     ensureOutputAudio();
 
+    // Check if the user said or typed the wake word "Hey, DriveLogic."
+    const wakeCheck = parseWakeWordInput(rawTrimmed);
+    if (wakeCheck.matched && wakeCheck.afterWake.length <= 2) {
+      // Pure wake word ("Hey, DriveLogic.") -> Record user wake call, open drawer, speak immediate Eclipse greeting, and ensure listening
+      const userMsgId = Math.random().toString();
+      setLiveTranscript(prev => [
+        ...prev,
+        { id: userMsgId, sender: 'user', text: rawTrimmed, timestamp: Date.now() }
+      ]);
+      savePersistentMessage({ sender: 'user', text: rawTrimmed }, userRef.current?.uid);
+      setActionNotification('Wake Word Active: "Hey, DriveLogic"');
+      setTimeout(() => setActionNotification(null), 3500);
+      setIsOpen(true);
+      setIsMini(false);
+      await speakGreeting(true);
+      return;
+    }
+
+    // If the user prefixed a command with "Hey, DriveLogic, <command>", strip the wake word prefix so Gemini executes the command cleanly
+    const trimmed = wakeCheck.matched && wakeCheck.afterWake.length > 2 ? wakeCheck.afterWake : rawTrimmed;
+
     // Add user message to transcript
     const userMsgId = Math.random().toString();
     setLiveTranscript(prev => [
       ...prev,
-      { id: userMsgId, sender: 'user', text: trimmed, timestamp: Date.now() }
+      { id: userMsgId, sender: 'user', text: rawTrimmed, timestamp: Date.now() }
     ]);
-    savePersistentMessage({ sender: 'user', text: trimmed }, userRef.current?.uid);
+    savePersistentMessage({ sender: 'user', text: rawTrimmed }, userRef.current?.uid);
 
     // If live WebSocket is connected, send text to Gemini Live
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -1035,82 +1186,28 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
     }
   };
 
-  // Speak DriveLogic greeting helper using Gemini 3.8 Flash + Eclipse Neural Female Voice (Kore)
-  const speakGreeting = useCallback(async (appendTranscript = false) => {
-    let greetingText = DRIVE_LOGIC_GREETING;
-    let preRenderedAudio: string | null = null;
+  const handleSendTextRef = useRef(handleSendText);
+  useEffect(() => {
+    handleSendTextRef.current = handleSendText;
+  });
 
-    try {
-      let customApiKey: string | undefined;
-      try {
-        const storedKey = localStorage.getItem('ztcd_gemini_api_key');
-        if (storedKey && storedKey.trim()) customApiKey = storedKey.trim();
-      } catch {}
-
-      const res = await fetch('/api/v1/startup-greeting', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(customApiKey ? { 'x-gemini-api-key': customApiKey } : {}),
-        },
-        body: JSON.stringify({ vehicleModel: vehicleModelRef.current }),
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.text && String(data.text).trim()) {
-          greetingText = String(data.text).trim();
-        }
-        if (data?.audio) {
-          preRenderedAudio = data.audio;
-        }
+  // Listen for "drivelogic:wake" events dispatched from GPSTab or anywhere in the dashboard
+  useEffect(() => {
+    const onGlobalWake = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail || {};
+      setActionNotification('Wake Word Detected: "Hey, DriveLogic"');
+      setTimeout(() => setActionNotification(null), 3500);
+      setIsOpen(true);
+      setIsMini(false);
+      if (detail.command && String(detail.command).trim().length > 2) {
+        handleSendTextRef.current(String(detail.command).trim());
+      } else {
+        speakGreeting(true);
       }
-    } catch {
-      // Fallback to default greeting text if network request fails
-    }
-
-    if (appendTranscript) {
-      setLiveTranscript(prev => {
-        const last = prev[prev.length - 1];
-        if (last && last.text === greetingText) return prev;
-        return [...prev, { id: Math.random().toString(), sender: 'ai', text: greetingText, timestamp: Date.now() }];
-      });
-    } else {
-      // Ensure startup greeting is visible at the top of the transcript
-      setLiveTranscript(prev => {
-        if (prev.length === 0) {
-          return [{ id: 'init-greeting', sender: 'ai', text: greetingText, timestamp: Date.now() }];
-        }
-        return prev;
-      });
-    }
-
-    if (voiceVolume !== 'mute' && typeof window !== 'undefined') {
-      try {
-        setActiveSpeechState('speaking');
-        ensureOutputAudio();
-        if (preRenderedAudio && outputAudioCtxRef.current && outputAnalyserRef.current) {
-          playAudioChunk(
-            outputAudioCtxRef.current,
-            preRenderedAudio,
-            outputAnalyserRef.current,
-            () => setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle')
-          );
-        } else if (outputAudioCtxRef.current && outputAnalyserRef.current) {
-          await speakWithEclipseTTS(
-            greetingText,
-            outputAudioCtxRef.current,
-            outputAnalyserRef.current,
-            () => setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle')
-          );
-        } else {
-          setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
-        }
-      } catch {
-        setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
-      }
-    }
-  }, [voiceVolume]);
+    };
+    window.addEventListener('drivelogic:wake', onGlobalWake);
+    return () => window.removeEventListener('drivelogic:wake', onGlobalWake);
+  }, [speakGreeting]);
 
   // Automatically speak "Hi, I'm DriveLogic. How can I assist you?" via Gemini 3.8 Flash + Eclipse voice as soon as the app loads
   useEffect(() => {
@@ -1143,12 +1240,16 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
     };
   }, [speakGreeting]);
 
-  // Continuous background wake-word detection for "Hey, DriveLogic" with auto-reconnect
+  // Continuous background wake-word detection for "Hey, DriveLogic" with auto-reconnect and interim debounce
   useEffect(() => {
     if (!wakeWordActive || isMicActive) {
       if (wakeWordRecRef.current) {
-        try { wakeWordRecRef.current.stop(); } catch {}
+        const oldRec = wakeWordRecRef.current;
         wakeWordRecRef.current = null;
+        try {
+          oldRec.onend = null;
+          oldRec.stop();
+        } catch {}
       }
       return;
     }
@@ -1159,72 +1260,120 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
 
     let isMounted = true;
     let restartTimer: any = null;
+    let wakeDebounceTimer: any = null;
+    let isListeningNow = false;
+
+    const triggerWakeAction = (afterWakeText: string) => {
+      if (!isMounted) return;
+      if (wakeDebounceTimer) {
+        clearTimeout(wakeDebounceTimer);
+        wakeDebounceTimer = null;
+      }
+
+      setActionNotification('Wake Word Detected: "Hey, DriveLogic"');
+      setTimeout(() => setActionNotification(null), 3500);
+      setIsOpen(true);
+      setIsMini(false);
+
+      if (wakeWordRecRef.current) {
+        const oldRec = wakeWordRecRef.current;
+        wakeWordRecRef.current = null;
+        try {
+          oldRec.onend = null;
+          oldRec.stop();
+        } catch {}
+      }
+      isListeningNow = false;
+
+      if (afterWakeText.length > 2) {
+        handleSendTextRef.current(afterWakeText);
+        startMic();
+      } else {
+        speakGreeting(true);
+        startMic();
+      }
+    };
 
     const startWakeWordListener = () => {
-      if (!isMounted || !wakeWordActiveRef.current || isMicActiveRef.current) return;
+      if (!isMounted || !wakeWordActiveRef.current || isMicActiveRef.current || isListeningNow) return;
       try {
         const rec = new SpeechRecognition();
         rec.continuous = true;
         rec.interimResults = true;
         rec.lang = 'en-US';
 
+        rec.onstart = () => {
+          isListeningNow = true;
+        };
+
         rec.onresult = (evt: any) => {
           for (let i = evt.resultIndex; i < evt.results.length; ++i) {
-            const transcript = String(evt.results[i][0]?.transcript || '').toLowerCase().trim();
-            const wakeMatch = transcript.match(/\b(?:hey|hi|ok|okay)?\s*drive\s*logic\b/i);
-            if (wakeMatch) {
-              const afterWake = transcript.slice((wakeMatch.index || 0) + wakeMatch[0].length).replace(/^[,.\s]+/, '').trim();
-              setActionNotification('Wake Word Detected: "Hey, DriveLogic"');
-              setTimeout(() => setActionNotification(null), 3500);
-              setIsOpen(true);
-              setIsMini(false);
-
-              try { rec.stop(); } catch {}
-              wakeWordRecRef.current = null;
-
-              if (afterWake.length > 2 && evt.results[i].isFinal) {
-                handleSendText(afterWake);
+            const transcript = String(evt.results[i][0]?.transcript || '').trim();
+            const { matched, afterWake } = parseWakeWordInput(transcript);
+            if (matched) {
+              if (evt.results[i].isFinal) {
+                triggerWakeAction(afterWake);
+                return;
               } else {
-                speakGreeting(true);
-                startMic();
+                // Debounce interim match by 550ms so user can finish speaking "Hey, DriveLogic." or a follow-up command
+                if (wakeDebounceTimer) clearTimeout(wakeDebounceTimer);
+                wakeDebounceTimer = setTimeout(() => {
+                  triggerWakeAction(afterWake);
+                }, 550);
               }
-              return;
             }
           }
         };
 
         rec.onerror = () => {
-          // Auto-reconnect silently on no-speech or transient browser errors
+          isListeningNow = false;
         };
 
         rec.onend = () => {
-          if (isMounted && wakeWordActiveRef.current && !isMicActiveRef.current) {
+          isListeningNow = false;
+          if (isMounted && wakeWordActiveRef.current && !isMicActiveRef.current && wakeWordRecRef.current === rec) {
             restartTimer = setTimeout(() => {
               startWakeWordListener();
             }, 600);
           }
         };
 
-        rec.start();
         wakeWordRecRef.current = rec;
+        rec.start();
       } catch {
-        // Retry if speech recognition is temporarily busy
-        restartTimer = setTimeout(startWakeWordListener, 2000);
+        isListeningNow = false;
+        restartTimer = setTimeout(startWakeWordListener, 1800);
       }
     };
 
     startWakeWordListener();
 
+    // Ensure wake-word listener starts immediately on any user interaction if initially deferred by browser permissions
+    const onUserGesture = () => {
+      if (isMounted && wakeWordActiveRef.current && !isMicActiveRef.current && !isListeningNow) {
+        startWakeWordListener();
+      }
+    };
+    window.addEventListener('pointerdown', onUserGesture, { passive: true });
+    window.addEventListener('keydown', onUserGesture, { passive: true });
+
     return () => {
       isMounted = false;
       if (restartTimer) clearTimeout(restartTimer);
+      if (wakeDebounceTimer) clearTimeout(wakeDebounceTimer);
+      window.removeEventListener('pointerdown', onUserGesture);
+      window.removeEventListener('keydown', onUserGesture);
       if (wakeWordRecRef.current) {
-        try { wakeWordRecRef.current.stop(); } catch {}
+        const oldRec = wakeWordRecRef.current;
         wakeWordRecRef.current = null;
+        try {
+          oldRec.onend = null;
+          oldRec.stop();
+        } catch {}
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wakeWordActive, isMicActive]);
+  }, [wakeWordActive, isMicActive, parseWakeWordInput, speakGreeting]);
 
   // Hands-Free Proactive Multi-Source 911 / Crime Radar / Waze / Weather / Prior-Trips / Prior-Chats Verbal Briefing
   const runProactiveHazardBriefing = useCallback(
