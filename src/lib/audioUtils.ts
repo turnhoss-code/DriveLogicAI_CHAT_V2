@@ -16,8 +16,18 @@ export function pcmToBase64(pcmData: Float32Array): string {
 
 let nextStartTime = 0;
 let scheduledSources: AudioBufferSourceNode[] = [];
+let playbackGeneration = 0;
+const activeTtsControllers = new Set<AbortController>();
 const registeredContexts = new Set<AudioContext>();
 let unlockListenersInstalled = false;
+
+export function getPlaybackGeneration(): number {
+  return playbackGeneration;
+}
+
+export function isAudioPlaying(): boolean {
+  return scheduledSources.length > 0;
+}
 
 function ensureAutoplayUnlockListeners(audioCtx: AudioContext) {
   registeredContexts.add(audioCtx);
@@ -49,13 +59,27 @@ export function playAudioChunk(
   audioCtx: AudioContext,
   base64: string,
   destination: AudioNode = audioCtx.destination,
-  onComplete?: () => void
+  onComplete?: () => void,
+  expectedGeneration?: number
 ): number {
+  if (expectedGeneration !== undefined && expectedGeneration !== playbackGeneration) {
+    return 0;
+  }
+
+  const myGen = playbackGeneration;
   ensureAutoplayUnlockListeners(audioCtx);
   if (audioCtx.state === 'suspended') {
     audioCtx.resume().catch(() => {});
   }
-  const binary = window.atob(base64);
+
+  let binary: string;
+  try {
+    binary = window.atob(base64);
+  } catch {
+    onComplete?.();
+    return 0;
+  }
+
   const len = binary.length;
   const rawBytes = new Uint8Array(len);
   for (let i = 0; i < len; i++) {
@@ -83,6 +107,10 @@ export function playAudioChunk(
     data[i] = dataView.getInt16(i * 2, true) / 0x8000;
   }
 
+  if (myGen !== playbackGeneration) {
+    return 0;
+  }
+
   const source = audioCtx.createBufferSource();
   source.buffer = buffer;
   source.connect(destination);
@@ -95,7 +123,7 @@ export function playAudioChunk(
   scheduledSources.push(source);
   source.onended = () => {
     scheduledSources = scheduledSources.filter(s => s !== source);
-    if (scheduledSources.length === 0) {
+    if (scheduledSources.length === 0 && myGen === playbackGeneration) {
       onComplete?.();
     }
   };
@@ -104,16 +132,34 @@ export function playAudioChunk(
   return buffer.duration;
 }
 
-export function resetAudioPlayback() {
-  scheduledSources.forEach(source => {
+export function resetAudioPlayback(): number {
+  playbackGeneration += 1;
+
+  // Abort any in-flight TTS requests immediately so delayed audio cannot start playing after interrupt
+  activeTtsControllers.forEach((controller) => {
     try {
-      source.stop();
+      controller.abort();
+    } catch {
+      // ignore
+    }
+  });
+  activeTtsControllers.clear();
+
+  // Immediately detach onended, disconnect, and stop every scheduled AudioBufferSourceNode
+  const toStop = scheduledSources;
+  scheduledSources = [];
+  toStop.forEach((source) => {
+    try {
+      source.onended = null;
+      source.disconnect();
+      source.stop(0);
     } catch {
       // ignore already stopped sources
     }
   });
-  scheduledSources = [];
+
   nextStartTime = 0;
+
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
       window.speechSynthesis.cancel();
@@ -121,6 +167,8 @@ export function resetAudioPlayback() {
       // ignore
     }
   }
+
+  return playbackGeneration;
 }
 
 /**
@@ -131,8 +179,14 @@ export async function speakWithEclipseTTS(
   text: string,
   audioCtx?: AudioContext | null,
   destination?: AudioNode,
-  onEnd?: () => void
+  onEnd?: () => void,
+  expectedGeneration?: number
 ): Promise<boolean> {
+  const myGen = expectedGeneration ?? playbackGeneration;
+  if (myGen !== playbackGeneration) {
+    return false;
+  }
+
   const cleanText = text
     .replace(/---[\s\S]*$/g, '')
     .replace(/[*#_`~]/g, '')
@@ -140,9 +194,12 @@ export async function speakWithEclipseTTS(
     .trim();
 
   if (!cleanText) {
-    onEnd?.();
+    if (myGen === playbackGeneration) onEnd?.();
     return false;
   }
+
+  const controller = new AbortController();
+  activeTtsControllers.add(controller);
 
   try {
     let customApiKey: string | undefined;
@@ -163,25 +220,40 @@ export async function speakWithEclipseTTS(
         text: cleanText.slice(0, 600),
         voice: 'Kore', // Eclipse Natural Voice only
       }),
+      signal: controller.signal,
     });
 
-    if (res.ok) {
+    if (myGen !== playbackGeneration) {
+      return false;
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    if (res.ok && contentType.includes('application/json')) {
       const data = await res.json();
+      if (myGen !== playbackGeneration) {
+        return false;
+      }
       if (data?.audio && audioCtx) {
         ensureAutoplayUnlockListeners(audioCtx);
         if (audioCtx.state === 'suspended') {
           audioCtx.resume().catch(() => {});
         }
-        playAudioChunk(audioCtx, data.audio, destination || audioCtx.destination, onEnd);
+        playAudioChunk(audioCtx, data.audio, destination || audioCtx.destination, onEnd, myGen);
         return true;
       }
     }
-  } catch (err) {
-    console.warn("Eclipse TTS streaming error:", err);
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      return false;
+    }
+    console.warn("Eclipse TTS streaming notice:", err?.message || err);
+  } finally {
+    activeTtsControllers.delete(controller);
   }
 
   // Never fall back to generic robot voices
-  onEnd?.();
+  if (myGen === playbackGeneration) {
+    onEnd?.();
+  }
   return false;
 }
-

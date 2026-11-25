@@ -33,7 +33,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
-import { pcmToBase64, playAudioChunk, resetAudioPlayback, speakWithEclipseTTS } from '../lib/audioUtils';
+import { pcmToBase64, playAudioChunk, resetAudioPlayback, speakWithEclipseTTS, getPlaybackGeneration, isAudioPlaying } from '../lib/audioUtils';
 import { 
   loadChatHistory, 
   savePersistentMessage, 
@@ -81,7 +81,42 @@ export interface LiveChatAssistantHandle {
   sendCommand: (cmd: string) => void;
 }
 
-const DRIVE_LOGIC_GREETING = "Hi, I'm DriveLogic. How can I assist you?";
+const DRIVE_LOGIC_GREETING = "DriveLogic ready.";
+
+function enforceThreeWordLimit(text: string): string {
+  const cleaned = String(text || '')
+    .replace(/---[\s\S]*$/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*#_`~"]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return 'Done.';
+  const words = cleaned.split(' ').filter(Boolean);
+  if (words.length <= 3) return cleaned;
+  const truncated = words.slice(0, 3).join(' ').replace(/[,;:\-]+$/, '');
+  return /[.!?]$/.test(truncated) ? truncated : `${truncated}.`;
+}
+
+function isStopCommand(raw: string): boolean {
+  const cleaned = String(raw || '')
+    .replace(/[.,!?;:'"()-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  return /^(?:stop|stop talking|shut up|be quiet|quiet|silence|cancel|interrupt|hush|shh|enough|pause|never mind|nevermind)$/.test(cleaned);
+}
+
+async function safeParseJson(res: Response): Promise<any | null> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    return null;
+  }
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
 
 const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantProps>(({ 
   speed = 0, 
@@ -185,6 +220,17 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
   const lastScannedDestinationRef = useRef<string>('');
   const receivedAudioThisTurnRef = useRef<boolean>(false);
   const currentAiSpeechTextRef = useRef<string>('');
+  const isAiSpeakingRef = useRef<boolean>(false);
+  const speechEndCooldownUntilRef = useRef<number>(0);
+  const ignoreIncomingTurnRef = useRef<boolean>(false);
+  const activeFetchAbortRef = useRef<AbortController | null>(null);
+  const turnGenRef = useRef<number>(0);
+  const msgSeqRef = useRef<number>(0);
+  const makeMsgId = useCallback((prefix: string) => {
+    msgSeqRef.current += 1;
+    return `${prefix}-${Date.now()}-${msgSeqRef.current}`;
+  }, []);
+  const handleInterruptRef = useRef<() => void>(() => {});
   const runProactiveHazardBriefingRef = useRef<(targetLoc?: string, preloadedText?: string, preloadedSources?: { title: string; uri: string }[]) => Promise<void>>(async () => {});
 
   useEffect(() => {
@@ -407,7 +453,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
           text: h.text,
           timestamp: h.timestamp 
         }));
-        const hasGreeting = mapped.some(m => m.text.includes("Hi, I'm DriveLogic") || m.text.includes("Hi, I'm Drive Logic"));
+        const hasGreeting = mapped.some(m => m.text.includes("DriveLogic ready") || m.text.includes("Hi, I'm DriveLogic") || m.text.includes("Hi, I'm Drive Logic"));
         setLiveTranscript(hasGreeting ? mapped : [
           { id: 'initial-drive-logic-greeting', sender: 'ai', text: DRIVE_LOGIC_GREETING, timestamp: Date.now() },
           ...mapped
@@ -627,38 +673,67 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
             return;
           }
 
+          // Interruption signal from server
+          if (msg.interrupted) {
+            ignoreIncomingTurnRef.current = false;
+            isAiSpeakingRef.current = false;
+            speechEndCooldownUntilRef.current = Date.now() + 250;
+            resetAudioPlayback();
+            currentAiSpeechTextRef.current = '';
+            receivedAudioThisTurnRef.current = false;
+            setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
+            return;
+          }
+
+          // Drop any late audio/text packets arriving after the user clicked Interrupt
+          if (ignoreIncomingTurnRef.current) {
+            if (msg.turnComplete) {
+              ignoreIncomingTurnRef.current = false;
+            }
+            return;
+          }
+
           // Live Audio Output chunks (24kHz PCM from Gemini Live / Eclipse TTS)
           if (msg.audio) {
             receivedAudioThisTurnRef.current = true;
+            isAiSpeakingRef.current = true;
             setActiveSpeechState('speaking');
             ensureOutputAudio();
             if (outputAudioCtxRef.current) {
               if (outputAudioCtxRef.current.state === 'suspended') {
                 outputAudioCtxRef.current.resume().catch(() => {});
               }
+              const currentGen = getPlaybackGeneration();
               playAudioChunk(
                 outputAudioCtxRef.current,
                 msg.audio,
                 outputAnalyserRef.current || outputAudioCtxRef.current.destination,
-                () => setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle')
+                () => {
+                  isAiSpeakingRef.current = false;
+                  speechEndCooldownUntilRef.current = Date.now() + 700;
+                  setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
+                },
+                currentGen
               );
             }
           }
 
-          // AI text subtitles transcription streaming
+          // AI text subtitles transcription streaming (strictly clamped to <= 3 words)
           if (msg.text) {
             currentAiSpeechTextRef.current += msg.text;
+            const clampedText = enforceThreeWordLimit(currentAiSpeechTextRef.current);
             setActiveSpeechState('speaking');
             setLiveTranscript(prev => {
-              const last = prev[prev.length - 1];
+              const cleanedPrev = prev.filter(m => m.id !== 'interim-voice');
+              const last = cleanedPrev[cleanedPrev.length - 1];
               if (last && last.sender === 'user') {
                 savePersistentMessage({ sender: 'user', text: last.text }, userRef.current?.uid);
               }
 
               if (last && last.sender === 'ai') {
-                return [...prev.slice(0, -1), { ...last, text: last.text + msg.text, sources: msg.sources || last.sources }];
+                return [...cleanedPrev.slice(0, -1), { ...last, text: clampedText, sources: msg.sources || last.sources }];
               } else {
-                return [...prev, { id: Math.random().toString(), sender: 'ai', text: msg.text, timestamp: Date.now(), sources: msg.sources }];
+                return [...cleanedPrev, { id: makeMsgId('ai'), sender: 'ai', text: clampedText, timestamp: Date.now(), sources: msg.sources }];
               }
             });
           }
@@ -678,33 +753,43 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
           if (msg.userText) {
             setActiveSpeechState('listening');
             setLiveTranscript(prev => {
-              const last = prev[prev.length - 1];
+              const cleanedPrev = prev.filter(m => m.id !== 'interim-voice');
+              const last = cleanedPrev[cleanedPrev.length - 1];
               if (last && last.sender === 'user') {
-                return [...prev.slice(0, -1), { ...last, text: msg.userText }];
+                return [...cleanedPrev.slice(0, -1), { ...last, text: msg.userText }];
               } else {
-                return [...prev, { id: Math.random().toString(), sender: 'user', text: msg.userText, timestamp: Date.now() }];
+                return [...cleanedPrev, { id: makeMsgId('user'), sender: 'user', text: msg.userText, timestamp: Date.now() }];
               }
             });
           }
 
           // Turn completed
           if (msg.turnComplete) {
-            const spokenSoFar = currentAiSpeechTextRef.current.trim();
+            const spokenSoFar = enforceThreeWordLimit(currentAiSpeechTextRef.current.trim());
             const hadAudio = receivedAudioThisTurnRef.current;
+            const hasText = Boolean(currentAiSpeechTextRef.current.trim());
             currentAiSpeechTextRef.current = '';
             receivedAudioThisTurnRef.current = false;
 
             // If no native audio chunks arrived from live stream, synthesize with Eclipse Neural Female Voice (Kore)
-            if (!hadAudio && spokenSoFar && voiceVolume !== 'mute') {
+            if (!hadAudio && hasText && voiceVolume !== 'mute') {
+              isAiSpeakingRef.current = true;
               setActiveSpeechState('speaking');
               ensureOutputAudio();
+              const currentGen = getPlaybackGeneration();
               speakWithEclipseTTS(
                 spokenSoFar,
                 outputAudioCtxRef.current,
                 outputAnalyserRef.current || undefined,
-                () => setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle')
+                () => {
+                  isAiSpeakingRef.current = false;
+                  speechEndCooldownUntilRef.current = Date.now() + 700;
+                  setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
+                },
+                currentGen
               );
             } else if (!hadAudio) {
+              isAiSpeakingRef.current = false;
               setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
             }
 
@@ -712,22 +797,6 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
               const last = prev[prev.length - 1];
               if (last && last.text.trim() && (last.sender === 'user' || last.sender === 'ai')) {
                 savePersistentMessage({ sender: last.sender, text: last.text }, userRef.current?.uid);
-              }
-              return prev;
-            });
-          }
-
-          // Interruption signal
-          if (msg.interrupted) {
-            resetAudioPlayback();
-            if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-            currentAiSpeechTextRef.current = '';
-            receivedAudioThisTurnRef.current = false;
-            setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
-            setLiveTranscript(prev => {
-              const last = prev[prev.length - 1];
-              if (last && last.sender === 'ai') {
-                return [...prev.slice(0, -1), { ...last, text: last.text + " [Interrupted]" }];
               }
               return prev;
             });
@@ -755,7 +824,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
             }
           }
         } catch (e: any) {
-          console.error("Live message parsing error:", e);
+          console.warn("Live message parsing notice:", e);
         }
       };
 
@@ -779,12 +848,14 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
   }, [voiceVolume, executeToolCall]);
 
   // Helper to match "Hey, DriveLogic." with any punctuation, spacing, or phonetic transcription variants
-  const parseWakeWordInput = useCallback((rawInput: string): { matched: boolean; afterWake: string } => {
+  const parseWakeWordInput = useCallback((rawInput: string, requirePrefix = false): { matched: boolean; afterWake: string } => {
     const raw = String(rawInput || '').trim();
     if (!raw) return { matched: false, afterWake: '' };
 
-    // Match variations like "hey, drive logic.", "hey drive-logic", "hi drivelogic", "okay drive logic", "hey driver logic"
-    const wakeRegex = /\b(?:(?:hey|hi|hello|ok|okay|yo)[,.\s\-]+)?(?:drive|driver)[\s\-_.,]*logic\b/i;
+    // When listening in background, require an explicit prefix ("hey/hi/ok") so speaker playback of "DriveLogic ready." never self-triggers
+    const wakeRegex = requirePrefix
+      ? /\b(?:hey|hi|hello|ok|okay|yo)[,.\s\-]+(?:drive|driver)[\s\-_.,]*logic\b/i
+      : /\b(?:(?:hey|hi|hello|ok|okay|yo)[,.\s\-]+)?(?:drive|driver)[\s\-_.,]*logic\b/i;
     const match = raw.match(wakeRegex);
     if (!match) {
       return { matched: false, afterWake: '' };
@@ -845,6 +916,10 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
       processor.connect(inputAudioCtx.destination);
 
       processor.onaudioprocess = (e) => {
+        // Guard against acoustic echo while AI is speaking
+        if (isAiSpeakingRef.current || isAudioPlaying() || Date.now() < speechEndCooldownUntilRef.current) {
+          return;
+        }
         // Stream raw PCM audio when SpeechRecognition is not handling discrete search-grounded turns
         if (!speechRecRef.current && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
           const base64 = pcmToBase64(e.inputBuffer.getChannelData(0));
@@ -875,16 +950,27 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
             }
 
             const currentSpoken = (finalTranscript || interimTranscript).trim();
-            if (currentSpoken && !finalTranscript.trim()) {
+            if (!currentSpoken) return;
+
+            // Voice barge-in: allow instant spoken "stop" / "quiet" / "interrupt" even while AI is speaking
+            if (isStopCommand(currentSpoken)) {
+              setLiveTranscript(prev => prev.filter(m => m.id !== 'interim-voice'));
+              handleInterruptRef.current();
+              return;
+            }
+
+            // Acoustic echo guard: ignore microphone pickup while Eclipse voice is speaking or cooling down
+            if (isAiSpeakingRef.current || isAudioPlaying() || Date.now() < speechEndCooldownUntilRef.current) {
+              setLiveTranscript(prev => prev.filter(m => m.id !== 'interim-voice'));
+              return;
+            }
+
+            if (!finalTranscript.trim()) {
               setActiveSpeechState('listening');
-              setLiveTranscript(prev => {
-                const last = prev[prev.length - 1];
-                if (last && last.sender === 'user' && last.id === 'interim-voice') {
-                  return [...prev.slice(0, -1), { ...last, text: currentSpoken }];
-                } else {
-                  return [...prev, { id: 'interim-voice', sender: 'user', text: currentSpoken, timestamp: Date.now() }];
-                }
-              });
+              setLiveTranscript(prev => [
+                ...prev.filter(m => m.id !== 'interim-voice'),
+                { id: 'interim-voice', sender: 'user', text: currentSpoken, timestamp: Date.now() }
+              ]);
             }
 
             if (finalTranscript.trim()) {
@@ -969,20 +1055,48 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
     }
   };
 
-  // Interrupt current AI speech
-  const handleInterrupt = () => {
+  // Interrupt current AI speech & cancel all in-flight responses immediately
+  const handleInterrupt = useCallback(() => {
+    turnGenRef.current += 1;
+    ignoreIncomingTurnRef.current = true;
+    isAiSpeakingRef.current = false;
+    speechEndCooldownUntilRef.current = Date.now() + 250;
+
+    if (activeFetchAbortRef.current) {
+      try {
+        activeFetchAbortRef.current.abort();
+      } catch {}
+      activeFetchAbortRef.current = null;
+    }
+
     resetAudioPlayback();
-    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
     currentAiSpeechTextRef.current = '';
     receivedAudioThisTurnRef.current = false;
-    setActiveSpeechState(isMicActive ? 'listening' : 'idle');
+    setIsScanningRadar(false);
+    setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
+
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ interrupt: true }));
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    handleInterruptRef.current = handleInterrupt;
+  }, [handleInterrupt]);
 
   // Speak DriveLogic greeting helper using Gemini 3.8 Flash + Eclipse Neural Female Voice (Kore)
   const speakGreeting = useCallback(async (appendTranscript = false) => {
+    turnGenRef.current += 1;
+    const myTurnGen = turnGenRef.current;
+    ignoreIncomingTurnRef.current = false;
+
+    if (activeFetchAbortRef.current) {
+      try { activeFetchAbortRef.current.abort(); } catch {}
+    }
+    const controller = new AbortController();
+    activeFetchAbortRef.current = controller;
+    const myPlaybackGen = resetAudioPlayback();
+
     let greetingText = DRIVE_LOGIC_GREETING;
     let preRenderedAudio: string | null = null;
 
@@ -1000,26 +1114,33 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
           ...(customApiKey ? { 'x-gemini-api-key': customApiKey } : {}),
         },
         body: JSON.stringify({ vehicleModel: vehicleModelRef.current }),
+        signal: controller.signal,
       });
 
+      if (myTurnGen !== turnGenRef.current || controller.signal.aborted) return;
+
       if (res.ok) {
-        const data = await res.json();
+        const data = await safeParseJson(res);
         if (data?.text && String(data.text).trim()) {
-          greetingText = String(data.text).trim();
+          greetingText = enforceThreeWordLimit(String(data.text).trim());
         }
         if (data?.audio) {
           preRenderedAudio = data.audio;
         }
       }
-    } catch {
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       // Fallback to default greeting text if network request fails
     }
 
+    if (myTurnGen !== turnGenRef.current || controller.signal.aborted) return;
+
     if (appendTranscript) {
       setLiveTranscript(prev => {
-        const last = prev[prev.length - 1];
-        if (last && last.text === greetingText && last.sender === 'ai') return prev;
-        return [...prev, { id: Math.random().toString(), sender: 'ai', text: greetingText, timestamp: Date.now() }];
+        const cleanedPrev = prev.filter(m => m.id !== 'interim-voice');
+        const last = cleanedPrev[cleanedPrev.length - 1];
+        if (last && last.text === greetingText && last.sender === 'ai') return cleanedPrev;
+        return [...cleanedPrev, { id: makeMsgId('ai'), sender: 'ai', text: greetingText, timestamp: Date.now() }];
       });
     } else {
       // Ensure startup greeting is visible at the top of the transcript
@@ -1033,30 +1154,39 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
 
     if (voiceVolume !== 'mute' && typeof window !== 'undefined') {
       try {
+        isAiSpeakingRef.current = true;
         setActiveSpeechState('speaking');
         ensureOutputAudio();
+        const onSpeechDone = () => {
+          isAiSpeakingRef.current = false;
+          speechEndCooldownUntilRef.current = Date.now() + 700;
+          setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
+        };
         if (preRenderedAudio && outputAudioCtxRef.current && outputAnalyserRef.current) {
           playAudioChunk(
             outputAudioCtxRef.current,
             preRenderedAudio,
             outputAnalyserRef.current,
-            () => setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle')
+            onSpeechDone,
+            myPlaybackGen
           );
         } else if (outputAudioCtxRef.current && outputAnalyserRef.current) {
           await speakWithEclipseTTS(
             greetingText,
             outputAudioCtxRef.current,
             outputAnalyserRef.current,
-            () => setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle')
+            onSpeechDone,
+            myPlaybackGen
           );
         } else {
-          setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
+          onSpeechDone();
         }
       } catch {
+        isAiSpeakingRef.current = false;
         setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
       }
     }
-  }, [voiceVolume]);
+  }, [voiceVolume, makeMsgId]);
 
   // Send text message (with Eclipse natural female voice reply, Google Search grounding & tool calls)
   const handleSendText = async (textToSend: string) => {
@@ -1065,15 +1195,32 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
 
     setTextInput('');
     setError(null);
+
+    // Handle explicit stop/interrupt text or voice command immediately
+    if (isStopCommand(rawTrimmed)) {
+      handleInterrupt();
+      return;
+    }
+
     ensureOutputAudio();
+
+    // Cancel any ongoing speech or fetch before starting this turn
+    if (activeFetchAbortRef.current) {
+      try { activeFetchAbortRef.current.abort(); } catch {}
+      activeFetchAbortRef.current = null;
+    }
+    const myPlaybackGen = resetAudioPlayback();
+    isAiSpeakingRef.current = false;
+    ignoreIncomingTurnRef.current = false;
+    turnGenRef.current += 1;
+    const myTurnGen = turnGenRef.current;
 
     // Check if the user said or typed the wake word "Hey, DriveLogic."
     const wakeCheck = parseWakeWordInput(rawTrimmed);
     if (wakeCheck.matched && wakeCheck.afterWake.length <= 2) {
-      // Pure wake word ("Hey, DriveLogic.") -> Record user wake call, open drawer, speak immediate Eclipse greeting, and ensure listening
-      const userMsgId = Math.random().toString();
+      const userMsgId = makeMsgId('user');
       setLiveTranscript(prev => [
-        ...prev,
+        ...prev.filter(m => m.id !== 'interim-voice'),
         { id: userMsgId, sender: 'user', text: rawTrimmed, timestamp: Date.now() }
       ]);
       savePersistentMessage({ sender: 'user', text: rawTrimmed }, userRef.current?.uid);
@@ -1088,10 +1235,10 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
     // If the user prefixed a command with "Hey, DriveLogic, <command>", strip the wake word prefix so Gemini executes the command cleanly
     const trimmed = wakeCheck.matched && wakeCheck.afterWake.length > 2 ? wakeCheck.afterWake : rawTrimmed;
 
-    // Add user message to transcript
-    const userMsgId = Math.random().toString();
+    // Add user message to transcript (stripping any lingering interim placeholder)
+    const userMsgId = makeMsgId('user');
     setLiveTranscript(prev => [
-      ...prev,
+      ...prev.filter(m => m.id !== 'interim-voice'),
       { id: userMsgId, sender: 'user', text: rawTrimmed, timestamp: Date.now() }
     ]);
     savePersistentMessage({ sender: 'user', text: rawTrimmed }, userRef.current?.uid);
@@ -1103,46 +1250,72 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
     } else {
       // REST fallback: Use /api/v1/cmd (which returns Google Search Grounding + Eclipse 24kHz PCM audio)
       setActiveSpeechState('thinking');
-      try {
-        const response = await fetch('/api/v1/cmd', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text: trimmed,
-            useSearch,
-            contextData: {
-              speed: speedRef.current,
-              rpm: rpmRef.current,
-              isRecording: isRecordingRef.current,
-              vehicleModel: vehicleModelRef.current,
-              coolantTemp: obdDataRef.current?.coolantTemp || 90,
-              dtcs: obdDataRef.current?.dtcs || [],
-              voltage: obdDataRef.current?.voltage || 14.2
-            },
-            history: liveTranscript.filter(m => m.sender === 'user' || m.sender === 'ai').map(m => ({
-              sender: m.sender,
-              text: m.text
-            }))
-          })
-        });
+      const controller = new AbortController();
+      activeFetchAbortRef.current = controller;
 
-        if (!response.ok) {
-          throw new Error(`Server returned ${response.status}`);
+      const payload = JSON.stringify({
+        text: trimmed,
+        useSearch,
+        contextData: {
+          speed: speedRef.current,
+          rpm: rpmRef.current,
+          isRecording: isRecordingRef.current,
+          vehicleModel: vehicleModelRef.current,
+          coolantTemp: obdDataRef.current?.coolantTemp || 90,
+          dtcs: obdDataRef.current?.dtcs || [],
+          voltage: obdDataRef.current?.voltage || 14.2
+        },
+        history: liveTranscript.filter(m => m.sender === 'user' || m.sender === 'ai').map(m => ({
+          sender: m.sender,
+          text: m.text
+        }))
+      });
+
+      const fetchCmdJson = async (): Promise<any | null> => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const response = await fetch('/api/v1/cmd', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payload,
+            signal: controller.signal
+          });
+          const parsed = await safeParseJson(response);
+          if (response.ok && parsed) {
+            return parsed;
+          }
+          // If server returned HTML (e.g. warmup/restart page), wait briefly and retry once
+          if (attempt === 0 && !controller.signal.aborted) {
+            await new Promise(r => setTimeout(r, 700));
+            continue;
+          }
+          return null;
+        }
+        return null;
+      };
+
+      try {
+        const data = await fetchCmdJson();
+        if (myTurnGen !== turnGenRef.current || controller.signal.aborted) {
+          return;
+        }
+        if (!data) {
+          setError("Reconnecting server...");
+          setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
+          return;
         }
 
-        const data = await response.json();
-        const replyText = data.text || data.reply || "Command executed.";
+        const replyText = enforceThreeWordLimit(data.text || data.reply || "Done.");
 
         // Add AI message to transcript with web search sources
-        const aiMsgId = Math.random().toString();
+        const aiMsgId = makeMsgId('ai');
         setLiveTranscript(prev => [
-          ...prev,
-          { 
-            id: aiMsgId, 
-            sender: 'ai', 
-            text: replyText, 
+          ...prev.filter(m => m.id !== 'interim-voice'),
+          {
+            id: aiMsgId,
+            sender: 'ai',
+            text: replyText,
             timestamp: Date.now(),
-            sources: data.sources 
+            sources: data.sources
           }
         ]);
         savePersistentMessage({ sender: 'ai', text: replyText }, userRef.current?.uid);
@@ -1155,33 +1328,47 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
 
         // Play Eclipse natural female voice (either pre-rendered data.audio or via speakWithEclipseTTS)
         if (voiceVolume !== 'mute') {
+          isAiSpeakingRef.current = true;
           setActiveSpeechState('speaking');
           ensureOutputAudio();
+          const onSpeechDone = () => {
+            isAiSpeakingRef.current = false;
+            speechEndCooldownUntilRef.current = Date.now() + 700;
+            setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
+          };
           if (data.audio && outputAudioCtxRef.current && outputAnalyserRef.current) {
             playAudioChunk(
               outputAudioCtxRef.current,
               data.audio,
               outputAnalyserRef.current,
-              () => setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle')
+              onSpeechDone,
+              myPlaybackGen
             );
           } else if (outputAudioCtxRef.current && outputAnalyserRef.current) {
             speakWithEclipseTTS(
               replyText,
               outputAudioCtxRef.current,
               outputAnalyserRef.current,
-              () => setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle')
+              onSpeechDone,
+              myPlaybackGen
             );
           } else {
-            setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
+            onSpeechDone();
           }
         } else {
           setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
         }
-
       } catch (err: any) {
-        console.error("Text chat fallback error:", err);
-        setError("Unable to process command. Please reconnect or check server.");
-        setActiveSpeechState('idle');
+        if (err?.name === 'AbortError' || myTurnGen !== turnGenRef.current) {
+          return;
+        }
+        console.warn("Text chat fallback notice:", err?.message || err);
+        setError("Server busy. Retry.");
+        setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
+      } finally {
+        if (activeFetchAbortRef.current === controller) {
+          activeFetchAbortRef.current = null;
+        }
       }
     }
   };
@@ -1309,7 +1496,21 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
         rec.onresult = (evt: any) => {
           for (let i = evt.resultIndex; i < evt.results.length; ++i) {
             const transcript = String(evt.results[i][0]?.transcript || '').trim();
-            const { matched, afterWake } = parseWakeWordInput(transcript);
+            if (!transcript) continue;
+
+            // Voice barge-in stop command even from background wake listener
+            if (isStopCommand(transcript)) {
+              handleInterruptRef.current();
+              return;
+            }
+
+            // Echo guard: never trigger wake word while Eclipse voice is speaking or cooling down
+            if (isAiSpeakingRef.current || isAudioPlaying() || Date.now() < speechEndCooldownUntilRef.current) {
+              continue;
+            }
+
+            // Require explicit "Hey/Hi/OK" prefix in background so AI output never self-triggers
+            const { matched, afterWake } = parseWakeWordInput(transcript, true);
             if (matched) {
               if (evt.results[i].isFinal) {
                 triggerWakeAction(afterWake);
@@ -1385,42 +1586,62 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
       if (isScanningRadar) return;
       setIsScanningRadar(true);
 
+      turnGenRef.current += 1;
+      const myTurnGen = turnGenRef.current;
+      ignoreIncomingTurnRef.current = false;
+
+      if (activeFetchAbortRef.current) {
+        try { activeFetchAbortRef.current.abort(); } catch {}
+      }
+      const controller = new AbortController();
+      activeFetchAbortRef.current = controller;
+      const myPlaybackGen = resetAudioPlayback();
+
       const effectiveLocation =
         targetLocation ||
         navigationRef.current?.to ||
         navigationRef.current?.from ||
         'Binghamton, NY';
 
+      const onSpeechDone = () => {
+        isAiSpeakingRef.current = false;
+        speechEndCooldownUntilRef.current = Date.now() + 700;
+        setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
+      };
+
       try {
         ensureOutputAudio();
 
         if (preloadedVerbalAlert) {
+          const shortAlert = enforceThreeWordLimit(preloadedVerbalAlert);
           setProactiveBanner({
-            text: preloadedVerbalAlert,
+            text: shortAlert,
             location: effectiveLocation,
             sources: preloadedSources,
             feeds: ['911 CAD Dispatch', 'Crime Radar App', 'Waze Live', 'Prior Trips', 'Prior Chats', 'Weather Radar']
           });
 
           setLiveTranscript(prev => [
-            ...prev,
+            ...prev.filter(m => m.id !== 'interim-voice'),
             {
-              id: Math.random().toString(),
+              id: makeMsgId('ai'),
               sender: 'ai',
-              text: preloadedVerbalAlert,
+              text: shortAlert,
               timestamp: Date.now(),
               sources: preloadedSources
             }
           ]);
-          savePersistentMessage({ sender: 'ai', text: preloadedVerbalAlert }, userRef.current?.uid);
+          savePersistentMessage({ sender: 'ai', text: shortAlert }, userRef.current?.uid);
 
           if (voiceVolume !== 'mute' && outputAudioCtxRef.current && outputAnalyserRef.current) {
+            isAiSpeakingRef.current = true;
             setActiveSpeechState('speaking');
             await speakWithEclipseTTS(
-              preloadedVerbalAlert,
+              shortAlert,
               outputAudioCtxRef.current,
               outputAnalyserRef.current,
-              () => setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle')
+              onSpeechDone,
+              myPlaybackGen
             );
           }
           setIsScanningRadar(false);
@@ -1452,6 +1673,8 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
           }
         }
 
+        if (myTurnGen !== turnGenRef.current || controller.signal.aborted) return;
+
         const customKey = localStorage.getItem('ztcd_gemini_api_key');
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (customKey && customKey.trim()) {
@@ -1477,18 +1700,22 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
               voltage: obdDataRef.current?.voltage || 14.2
             },
             includeAudio: true
-          })
+          }),
+          signal: controller.signal
         });
 
-        if (!res.ok) {
+        if (myTurnGen !== turnGenRef.current || controller.signal.aborted) return;
+
+        const data = res.ok ? await safeParseJson(res) : null;
+        if (!data) {
           throw new Error(`Proactive radar returned ${res.status}`);
         }
 
-        const data = await res.json();
-        const verbalText =
+        const verbalText = enforceThreeWordLimit(
           data.verbalAlert ||
           data.summary ||
-          `Heads up from DriveLogic: Scanning 911 dispatch, Crime Radar, Waze, and prior trip logs for ${effectiveLocation}. Drive with caution.`;
+          "Hazards ahead nearby."
+        );
 
         const feedLabels = Array.isArray(data.scrapedFeeds)
           ? data.scrapedFeeds.map((f: any) => f.source)
@@ -1502,9 +1729,9 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
         });
 
         setLiveTranscript(prev => [
-          ...prev,
+          ...prev.filter(m => m.id !== 'interim-voice'),
           {
-            id: Math.random().toString(),
+            id: makeMsgId('ai'),
             sender: 'ai',
             text: verbalText,
             timestamp: Date.now(),
@@ -1514,6 +1741,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
         savePersistentMessage({ sender: 'ai', text: verbalText }, userRef.current?.uid);
 
         if (voiceVolume !== 'mute') {
+          isAiSpeakingRef.current = true;
           setActiveSpeechState('speaking');
           ensureOutputAudio();
           if (data.audio && outputAudioCtxRef.current && outputAnalyserRef.current) {
@@ -1521,26 +1749,33 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
               outputAudioCtxRef.current,
               data.audio,
               outputAnalyserRef.current,
-              () => setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle')
+              onSpeechDone,
+              myPlaybackGen
             );
           } else if (outputAudioCtxRef.current && outputAnalyserRef.current) {
             await speakWithEclipseTTS(
               verbalText,
               outputAudioCtxRef.current,
               outputAnalyserRef.current,
-              () => setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle')
+              onSpeechDone,
+              myPlaybackGen
             );
           } else {
-            setActiveSpeechState(isMicActiveRef.current ? 'listening' : 'idle');
+            onSpeechDone();
           }
         }
-      } catch (err) {
-        console.warn('[DriveLogic Proactive 911 & Hazard Scan Notice]:', err);
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          console.warn('[DriveLogic Proactive 911 & Hazard Scan Notice]:', err);
+        }
       } finally {
+        if (activeFetchAbortRef.current === controller) {
+          activeFetchAbortRef.current = null;
+        }
         setIsScanningRadar(false);
       }
     },
-    [isScanningRadar, voiceVolume]
+    [isScanningRadar, voiceVolume, makeMsgId]
   );
 
   useEffect(() => {
@@ -1698,6 +1933,18 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
           >
             <Siren size={15} className={cn(isScanningRadar && "animate-spin")} />
           </button>
+
+          {(activeSpeechState === 'speaking' || activeSpeechState === 'thinking' || isScanningRadar) && (
+            <button
+              type="button"
+              onClick={handleInterrupt}
+              className="px-3 py-2 rounded-full bg-red-600 hover:bg-red-500 text-white border border-red-400 shadow-[0_0_16px_rgba(239,68,68,0.5)] text-[10px] font-mono font-bold uppercase flex items-center gap-1.5 transition-all cursor-pointer animate-pulse"
+              title="Stop DriveLogic voice immediately"
+            >
+              <Square size={10} fill="currentColor" />
+              <span>Stop</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -1870,7 +2117,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
                     <div className="w-12 h-12 rounded-full bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 mb-3 shadow-[0_0_15px_rgba(16,185,129,0.15)]">
                       <Headphones size={22} />
                     </div>
-                    <p className="text-xs font-semibold text-white/85">Hi, I'm DriveLogic. How can I assist you?</p>
+                    <p className="text-xs font-semibold text-white/85">{DRIVE_LOGIC_GREETING}</p>
                     <p className="text-[10.5px] text-white/40 max-w-[240px] leading-relaxed mt-1">
                       Say <strong className="text-emerald-300">"Hey, DriveLogic"</strong> anytime for hands-free control, 911 & Crime Radar alerts, diagnostics, and general web queries.
                     </p>
@@ -1975,12 +2222,13 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
                     {getStatusLabel()}
                   </span>
 
-                  {/* Interrupt Button (Visible during AI speech) */}
-                  {activeSpeechState === 'speaking' && (
+                  {/* Interrupt Button (Visible whenever AI is speaking, thinking, or scanning) */}
+                  {(activeSpeechState === 'speaking' || activeSpeechState === 'thinking' || isScanningRadar) && (
                     <button
+                      type="button"
                       onClick={handleInterrupt}
-                      className="px-2 py-0.5 rounded-full bg-red-500/20 hover:bg-red-500/30 text-red-300 border border-red-500/40 text-[8.5px] font-mono flex items-center gap-1 transition-all cursor-pointer"
-                      title="Stop DriveLogic voice speech"
+                      className="px-2.5 py-0.5 rounded-full bg-red-500/25 hover:bg-red-500/40 text-red-200 border border-red-500/60 text-[8.5px] font-mono font-bold flex items-center gap-1 transition-all cursor-pointer shrink-0"
+                      title="Stop DriveLogic voice immediately"
                     >
                       <Square size={8} fill="currentColor" />
                       <span>Interrupt</span>

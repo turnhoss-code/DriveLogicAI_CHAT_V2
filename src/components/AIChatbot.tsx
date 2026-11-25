@@ -10,7 +10,7 @@ import { speakWithEclipseTTS, resetAudioPlayback } from '../lib/audioUtils';
 export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClose: () => void, userId?: string }) {
   const defaultMessage = {
     role: 'ai' as const,
-    text: "Hi, I'm **DriveLogic** (with **Eclipse** voice). I'm your general assistant and hands-free vehicle co-pilot — grounded with live Google Search for diagnostics, TSBs, traffic, weather, and general knowledge, plus full control of all app features."
+    text: "DriveLogic ready."
   };
   const [messages, setMessages] = useState<{ role: 'user' | 'ai'; text: string; }[]>([defaultMessage]);
   const [input, setInput] = useState('');
@@ -65,6 +65,7 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
   const speakReplyWithEclipse = async (text: string) => {
     if (!voiceEnabled || !text.trim()) return;
     try {
+      const gen = resetAudioPlayback();
       if (!audioCtxRef.current) {
         audioCtxRef.current = new AudioContext({ sampleRate: 24000 });
       }
@@ -72,9 +73,15 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
         await audioCtxRef.current.resume();
       }
       setIsSpeaking(true);
-      await speakWithEclipseTTS(text, audioCtxRef.current, audioCtxRef.current.destination, () => {
-        setIsSpeaking(false);
-      });
+      await speakWithEclipseTTS(
+        text,
+        audioCtxRef.current,
+        audioCtxRef.current.destination,
+        () => {
+          setIsSpeaking(false);
+        },
+        gen
+      );
     } catch {
       setIsSpeaking(false);
     }
@@ -176,13 +183,25 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
               </div>
             </div>
             <div className="flex items-center gap-1">
+              {isSpeaking && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetAudioPlayback();
+                    setIsSpeaking(false);
+                  }}
+                  className="px-2 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/35 text-red-300 border border-red-500/50 text-[10px] font-mono font-bold transition-colors cursor-pointer"
+                  title="Stop speaking immediately"
+                >
+                  Stop
+                </button>
+              )}
               <button
                 onClick={() => {
                   const next = !voiceEnabled;
                   setVoiceEnabled(next);
                   if (!next) {
                     resetAudioPlayback();
-                    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
                     setIsSpeaking(false);
                   }
                 }}
