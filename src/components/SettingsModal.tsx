@@ -266,33 +266,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   Gemini Voice Volume
                 </label>
                 <span className="text-[9px] font-mono px-2 py-0.5 rounded bg-car-accent/20 text-car-accent uppercase font-bold">
-                  {geminiVolume} (Active)
+                  {geminiVolume === 'low' ? 'Low (35%)' : geminiVolume === 'medium' ? 'Medium (75%)' : 'High (125%)'}
                 </span>
               </div>
               <p className="text-[10px] text-white/40">
                 Adjust the voice output volume for Gemini continuous co-pilot speech responses.
               </p>
-              <div className="grid grid-cols-3 gap-2">
-                {[
-                  { id: 'low', label: 'Low', desc: 'Soft & quiet' },
-                  { id: 'medium', label: 'Medium', desc: 'Balanced road level' },
-                  { id: 'high', label: 'High', desc: 'Loud cabin audio' },
-                ].map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => handleVolumeChange(item.id as any)}
-                    className={cn(
-                      "p-2.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between",
-                      geminiVolume === item.id 
-                        ? "bg-car-accent/20 border-car-accent text-white shadow-sm ring-1 ring-car-accent/50" 
-                        : "bg-white/5 border-white/10 text-white/60 hover:bg-white/10 hover:text-white"
-                    )}
-                  >
-                    <span className="text-xs font-bold font-mono uppercase">{item.label}</span>
-                    <span className="text-[9px] text-white/40 mt-1 leading-tight">{item.desc}</span>
-                  </button>
-                ))}
+              <div className="space-y-2 pt-1">
+                <input
+                  type="range"
+                  min="0"
+                  max="2"
+                  step="0.05"
+                  value={geminiVolume === 'low' ? 0.35 : geminiVolume === 'medium' ? 0.75 : 1.25}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    const volTag = val <= 0.5 ? 'low' : val <= 1.0 ? 'medium' : 'high';
+                    handleVolumeChange(volTag);
+                  }}
+                  className="w-full h-2 bg-white/10 rounded-lg appearance-none cursor-pointer accent-car-accent"
+                />
+                <div className="flex justify-between text-[9px] font-mono text-white/40 px-0.5">
+                  <span>Mute (0%)</span>
+                  <span>Low (35%)</span>
+                  <span>Med (75%)</span>
+                  <span>High (125%)</span>
+                  <span>Max (200%)</span>
+                </div>
               </div>
             </section>
 

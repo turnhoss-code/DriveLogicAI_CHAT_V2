@@ -113,7 +113,22 @@ export function playAudioChunk(
 
   const source = audioCtx.createBufferSource();
   source.buffer = buffer;
-  source.connect(destination);
+
+  // Insert a GainNode for smooth tail fade-out and click/static suppression
+  const chunkGain = audioCtx.createGain();
+  const now = audioCtx.currentTime;
+  const dur = buffer.duration;
+  
+  // Fade in slightly at start and fade out during last 15ms to eliminate end-of-buffer clicks/static
+  chunkGain.gain.setValueAtTime(0.001, now);
+  chunkGain.gain.linearRampToValueAtTime(1.0, now + 0.008);
+  if (dur > 0.03) {
+    chunkGain.gain.setValueAtTime(1.0, now + dur - 0.015);
+    chunkGain.gain.linearRampToValueAtTime(0.0, now + dur);
+  }
+
+  source.connect(chunkGain);
+  chunkGain.connect(destination);
 
   if (nextStartTime < audioCtx.currentTime) {
     nextStartTime = audioCtx.currentTime;
@@ -128,8 +143,18 @@ export function playAudioChunk(
     }
   };
 
-  nextStartTime += buffer.duration;
-  return buffer.duration;
+  nextStartTime += dur;
+  return dur;
+}
+
+let masterVolumeNode: GainNode | null = null;
+
+export function setMasterAudioVolume(audioCtx: AudioContext, destination: AudioNode, volumeLevel: number) {
+  if (!masterVolumeNode) {
+    masterVolumeNode = audioCtx.createGain();
+    masterVolumeNode.connect(destination);
+  }
+  masterVolumeNode.gain.setValueAtTime(Math.max(0, Math.min(2, volumeLevel)), audioCtx.currentTime);
 }
 
 export function resetAudioPlayback(): number {

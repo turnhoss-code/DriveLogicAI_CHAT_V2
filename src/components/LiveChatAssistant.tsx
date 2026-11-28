@@ -439,6 +439,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
     setVoiceVolume(next);
     localStorage.setItem('ztcd_gemini_voice_volume', next);
     if (outputGainRef.current) {
+      outputGainRef.current.gain.value = getGainValue(next);
     }
   };
 

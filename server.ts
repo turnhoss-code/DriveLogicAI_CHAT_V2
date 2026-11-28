@@ -714,11 +714,10 @@ function enforceThreeWordLimit(text: string): string {
     .replace(/[*#_`~"]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!cleaned) return 'Done.';
-  const words = cleaned.split(' ').filter(Boolean);
-  if (words.length <= 3) return cleaned;
-  const truncated = words.slice(0, 3).join(' ').replace(/[,;:\-]+$/, '');
-  return /[.!?]$/.test(truncated) ? truncated : `${truncated}.`;
+  if (!cleaned) return 'DriveLogic ready.';
+  const sentences = cleaned.split(/(?<=[.!?])\s+/).filter(Boolean);
+  if (sentences.length <= 2) return cleaned;
+  return sentences.slice(0, 2).join(' ');
 }
 
 function isPureWakeWordPhrase(text: string): boolean {
@@ -1196,10 +1195,10 @@ async function startServer() {
 
       const systemInstruction = `You are DriveLogic (Eclipse voice), a hands-free automotive assistant and voice controller.
 MANDATORY OPERATING RULES:
-1. CRITICAL: Respond in NO MORE THAN 3 WORDS. Every reply MUST be 1, 2, or 3 words maximum. Never exceed 3 words.
+1. CRITICAL: Provide concise, clear answers (1 to 2 natural sentences max) suitable for driving.
 2. ONLY speak Waze, 911 CAD dispatch, and Crime Radar data UPON REQUEST from the driver. Never volunteer unsolicited Waze or Crime Radar alerts.
-3. Use Google Search to verify facts, diagnostics, weather, or answers, then summarize the answer in 3 words or fewer.
-4. Whenever the user asks to switch tabs, open/close settings, connect ELM327 BLE/USB, run diagnostics, start/stop trip recording, toggle simulation, log a pothole/damage point, set navigation, expand/minimize the map, filter road hazards, manage maintenance tasks, or back up to Google Drive, ALWAYS invoke the matching function declaration tool and reply in 3 words or fewer.`;
+3. Use Google Search to verify facts, diagnostics, weather, or answers, then summarize concisely.
+4. Whenever the user asks to switch tabs, open/close settings, connect ELM327 BLE/USB, run diagnostics, start/stop trip recording, toggle simulation, log a pothole/damage point, set navigation, expand/minimize the map, filter road hazards, manage maintenance tasks, or back up to Google Drive, ALWAYS invoke the matching function declaration tool and reply concisely.`;
 
       const formattedHistory = Array.isArray(history)
         ? history.map((msg: any) => ({
@@ -2043,7 +2042,7 @@ Include 6 to 7 distinct hazards covering at least: 1 'dispatch_911' (911 call), 
 Your default wake word is "Hey, DriveLogic" and your signature greeting is "DriveLogic ready.".
 
 MANDATORY OPERATING RULES:
-1. CRITICAL: Respond in NO MORE THAN 3 WORDS. Every reply MUST be 1, 2, or 3 words maximum. Never speak or write more than 3 words.
+1. CRITICAL: Provide concise, clear answers (1 to 2 natural sentences max) suitable for safe driving.
 2. ONLY speak Waze, 911 CAD dispatch, and Crime Radar data UPON REQUEST from the driver. NEVER volunteer unsolicited Waze or Crime Radar alerts.
 3. Search the web when diagnosing vehicles or answering questions, then summarize in 3 words or fewer.
 4. Always invoke the matching function declaration tool for dashboard commands, then confirm in 3 words or fewer.
