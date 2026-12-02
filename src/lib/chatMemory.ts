@@ -1,51 +1,127 @@
-import { db } from '../firebase';
-import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  onSnapshot,
+  query,
+  setDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { auth, db } from '../firebase';
+import { handleFirestoreError, OperationType } from './firestore';
 import { Trip, TripEvent } from '../types';
+
+export type ChatChannel = 'live' | 'chatbot';
 
 export interface PersistentChatMessage {
   id: string;
   sender: 'user' | 'ai';
   text: string;
   timestamp: number;
+  channel?: ChatChannel;
 }
 
-const LOCAL_STORAGE_KEY = 'ztcd_persistent_chat_history';
+const CHAT_COLLECTION = 'chat_messages';
+const MAX_CHAT_HISTORY = 60;
+const MAX_TEXT_LENGTH = 4000;
+const ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+const getStorageKey = (channel: ChatChannel) =>
+  channel === 'chatbot' ? 'ztcd_ai_chatbot_history' : 'ztcd_persistent_chat_history';
+
+function sanitizeDocId(rawId?: string): string {
+  const cleaned = String(rawId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (cleaned && ID_REGEX.test(cleaned)) {
+    return cleaned.slice(0, 128);
+  }
+  return `msg_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+}
+
+function canSyncUserWithFirestore(userId?: string | null): userId is string {
+  return Boolean(
+    userId &&
+    ID_REGEX.test(userId) &&
+    auth.currentUser &&
+    auth.currentUser.uid === userId
+  );
+}
 
 /**
- * Loads persistent chat history from Firestore (if user signed in) or localStorage
+ * Synchronous 0ms local cache read so UI never waits for network round-trips.
  */
-export async function loadChatHistory(userId?: string | null): Promise<PersistentChatMessage[]> {
-  // Try local storage first for instant load
-  let cached: PersistentChatMessage[] = [];
+export function getCachedChatHistory(channel: ChatChannel = 'live'): PersistentChatMessage[] {
   try {
-    const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
+    const raw = localStorage.getItem(getStorageKey(channel));
     if (raw) {
-      cached = JSON.parse(raw);
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((m) => m && typeof m.text === 'string' && (m.sender === 'user' || m.sender === 'ai' || m.role === 'user' || m.role === 'ai'))
+          .map((m, idx) => ({
+            id: sanitizeDocId(m.id || `cached_${m.timestamp || idx}`),
+            sender: (m.sender || m.role) === 'user' ? 'user' : 'ai',
+            text: String(m.text),
+            timestamp: typeof m.timestamp === 'number' ? m.timestamp : Date.now() - (parsed.length - idx),
+            channel,
+          }));
+      }
     }
-  } catch (err) {
-    console.warn('Failed to parse cached chat history', err);
+  } catch {
+    // ignore malformed local cache
+  }
+  return [];
+}
+
+function writeLocalCache(messages: PersistentChatMessage[], channel: ChatChannel): void {
+  try {
+    localStorage.setItem(getStorageKey(channel), JSON.stringify(messages.slice(-MAX_CHAT_HISTORY)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+/**
+ * Asynchronously pulls chat history from Firestore (cache-first with non-blocking cloud hydration).
+ */
+export async function loadChatHistory(
+  userId?: string | null,
+  channel: ChatChannel = 'live'
+): Promise<PersistentChatMessage[]> {
+  const cached = getCachedChatHistory(channel);
+  if (!canSyncUserWithFirestore(userId)) {
+    return cached;
   }
 
-  // If user signed in, sync with Firestore
-  if (userId) {
-    try {
-      const userRef = doc(db, 'users', userId);
-      const snap = await getDoc(userRef);
-      if (snap.exists()) {
-        const data = snap.data();
-        if (data.chatHistory && Array.isArray(data.chatHistory) && data.chatHistory.length > 0) {
-          // Merge or take firestore history
-          const remote: PersistentChatMessage[] = data.chatHistory;
-          // Deduplicate by timestamp and id
-          const combinedMap = new Map<string, PersistentChatMessage>();
-          [...cached, ...remote].forEach(m => combinedMap.set(m.id || `${m.timestamp}-${m.sender}`, m));
-          const sorted = Array.from(combinedMap.values()).sort((a, b) => a.timestamp - b.timestamp);
-          localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(sorted));
-          return sorted;
-        }
+  try {
+    const q = query(collection(db, CHAT_COLLECTION), where('userId', '==', userId));
+    const snap = await getDocs(q);
+    const remote: PersistentChatMessage[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      if (d && d.channel === channel && typeof d.text === 'string') {
+        remote.push({
+          id: docSnap.id,
+          sender: d.sender === 'user' ? 'user' : 'ai',
+          text: d.text,
+          timestamp: typeof d.timestamp === 'number' ? d.timestamp : Date.now(),
+          channel,
+        });
       }
-    } catch (err) {
-      console.warn('Could not retrieve chat history from Firestore, using cache', err);
+    });
+
+    if (remote.length > 0) {
+      remote.sort((a, b) => a.timestamp - b.timestamp);
+      const bounded = remote.slice(-MAX_CHAT_HISTORY);
+      writeLocalCache(bounded, channel);
+      return bounded;
+    }
+  } catch (error) {
+    try {
+      handleFirestoreError(error, OperationType.LIST, CHAT_COLLECTION);
+    } catch {
+      // Fall back gracefully to local cache if offline or permissions are pending
     }
   }
 
@@ -53,78 +129,156 @@ export async function loadChatHistory(userId?: string | null): Promise<Persisten
 }
 
 /**
- * Saves a new message to persistent chat history in both localStorage and Firestore
+ * Real-time asynchronous Firestore subscription (onSnapshot) for instant cross-session chat pulls.
+ * Immediately emits local cached messages at 0ms while streaming Firestore updates in the background.
+ */
+export function subscribeToChatHistory(
+  userId: string | null | undefined,
+  channel: ChatChannel,
+  onUpdate: (messages: PersistentChatMessage[]) => void
+): () => void {
+  const cached = getCachedChatHistory(channel);
+  if (cached.length > 0) {
+    onUpdate(cached);
+  }
+
+  if (!canSyncUserWithFirestore(userId)) {
+    return () => {};
+  }
+
+  const q = query(collection(db, CHAT_COLLECTION), where('userId', '==', userId));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const remote: PersistentChatMessage[] = [];
+      snapshot.forEach((docSnap) => {
+        const d = docSnap.data();
+        if (d && d.channel === channel && typeof d.text === 'string') {
+          remote.push({
+            id: docSnap.id,
+            sender: d.sender === 'user' ? 'user' : 'ai',
+            text: d.text,
+            timestamp: typeof d.timestamp === 'number' ? d.timestamp : Date.now(),
+            channel,
+          });
+        }
+      });
+      if (remote.length > 0) {
+        remote.sort((a, b) => a.timestamp - b.timestamp);
+        const bounded = remote.slice(-MAX_CHAT_HISTORY);
+        writeLocalCache(bounded, channel);
+        onUpdate(bounded);
+      }
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, CHAT_COLLECTION);
+      } catch {
+        // Structured error logged; keep live chat responsive on cached data
+      }
+    }
+  );
+}
+
+/**
+ * Optimistically saves a message to local cache at 0ms and asynchronously writes to Firestore
+ * in the background without blocking live chat responses or audio playback.
  */
 export async function savePersistentMessage(
   msg: { sender: 'user' | 'ai'; text: string; id?: string; timestamp?: number },
-  userId?: string | null
+  userId?: string | null,
+  channel: ChatChannel = 'live'
 ): Promise<PersistentChatMessage[]> {
-  const newMsg: PersistentChatMessage = {
-    id: msg.id || Math.random().toString(36).substring(2, 9),
-    sender: msg.sender,
-    text: msg.text,
-    timestamp: msg.timestamp || Date.now(),
-  };
-
-  let history: PersistentChatMessage[] = [];
-  try {
-    const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
-    if (raw) {
-      history = JSON.parse(raw);
-    }
-  } catch (err) {
-    history = [];
+  const trimmedText = String(msg.text || '').trim().slice(0, MAX_TEXT_LENGTH);
+  if (!trimmedText) {
+    return getCachedChatHistory(channel);
   }
 
-  // Avoid duplicate consecutive identical messages within 2 seconds
+  const now = typeof msg.timestamp === 'number' && msg.timestamp > 0 ? msg.timestamp : Date.now();
+  const newMsg: PersistentChatMessage = {
+    id: sanitizeDocId(msg.id || `msg_${now}_${Math.random().toString(36).substring(2, 8)}`),
+    sender: msg.sender,
+    text: trimmedText,
+    timestamp: now,
+    channel,
+  };
+
+  const history = getCachedChatHistory(channel);
   const last = history[history.length - 1];
-  if (last && last.sender === newMsg.sender && last.text === newMsg.text && Math.abs(last.timestamp - newMsg.timestamp) < 3000) {
+  if (
+    last &&
+    last.sender === newMsg.sender &&
+    last.text === newMsg.text &&
+    Math.abs(last.timestamp - newMsg.timestamp) < 3000
+  ) {
     return history;
   }
 
-  const updated = [...history, newMsg].slice(-100); // Keep last 100 turns
-  localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(updated));
+  const updated = [...history, newMsg].slice(-MAX_CHAT_HISTORY);
+  writeLocalCache(updated, channel);
 
-  // Sync to Firestore if authenticated
-  if (userId) {
-    try {
-      const userRef = doc(db, 'users', userId);
-      await updateDoc(userRef, {
-        chatHistory: updated,
-        updatedAt: Date.now(),
-      }).catch(async (err: any) => {
-        if (err.code === 'not-found' || (err.message && err.message.includes('not found'))) {
-          await setDoc(userRef, {
-            chatHistory: updated,
-            updatedAt: Date.now(),
-            createdAt: Date.now(),
-          }, { merge: true });
-        }
-      });
-    } catch (err) {
-      console.warn('Failed to sync chat message to Firestore', err);
-    }
+  // Fire-and-forget asynchronous Firestore write (O(1) document write, never blocks caller)
+  if (canSyncUserWithFirestore(userId)) {
+    const docPath = `${CHAT_COLLECTION}/${newMsg.id}`;
+    void setDoc(doc(db, CHAT_COLLECTION, newMsg.id), {
+      userId,
+      channel,
+      sender: newMsg.sender,
+      text: newMsg.text,
+      timestamp: newMsg.timestamp,
+      createdAt: newMsg.timestamp,
+    }).catch((error) => {
+      try {
+        handleFirestoreError(error, OperationType.CREATE, docPath);
+      } catch {
+        // Logged via structured FirestoreErrorInfo without interrupting live chat
+      }
+    });
   }
 
   return updated;
 }
 
 /**
- * Clears persistent chat history
+ * Immediately clears local chat cache and asynchronously deletes the user's channel messages in Firestore.
  */
-export async function clearPersistentHistory(userId?: string | null): Promise<void> {
-  localStorage.removeItem(LOCAL_STORAGE_KEY);
-  if (userId) {
-    try {
-      const userRef = doc(db, 'users', userId);
-      await updateDoc(userRef, {
-        chatHistory: [],
-        updatedAt: Date.now(),
-      });
-    } catch (err) {
-      console.warn('Failed to clear chat history in Firestore', err);
-    }
+export async function clearPersistentHistory(
+  userId?: string | null,
+  channel: ChatChannel = 'live'
+): Promise<void> {
+  try {
+    localStorage.removeItem(getStorageKey(channel));
+  } catch {
+    // ignore
   }
+
+  if (!canSyncUserWithFirestore(userId)) {
+    return;
+  }
+
+  // Run Firestore cleanup asynchronously without blocking UI reset
+  void (async () => {
+    try {
+      const q = query(collection(db, CHAT_COLLECTION), where('userId', '==', userId));
+      const snap = await getDocs(q);
+      const targets = snap.docs.filter((d) => d.data()?.channel === channel);
+      if (targets.length === 0) return;
+
+      const batch = writeBatch(db);
+      targets.slice(0, 450).forEach((docSnap) => batch.delete(docSnap.ref));
+      await batch.commit();
+
+      if (targets.length > 450) {
+        await Promise.all(targets.slice(450).map((docSnap) => deleteDoc(docSnap.ref)));
+      }
+    } catch (error) {
+      try {
+        handleFirestoreError(error, OperationType.DELETE, CHAT_COLLECTION);
+      } catch {
+        // Logged via structured FirestoreErrorInfo
+      }
+    }
+  })();
 }
 
 /**
@@ -178,7 +332,6 @@ export function formatHarshEventsSummary(trips: Trip[]): string {
     return "No harsh driving events logged.";
   }
 
-  // Sort descending by timestamp
   allEvents.sort((a, b) => b.event.timestamp - a.event.timestamp);
 
   const top10 = allEvents.slice(0, 10);

@@ -1,10 +1,9 @@
 import React, { useState } from 'react';
-import { Activity, History, AlertTriangle, ChevronRight, Clock, MapPin, ChevronDown, Download, Key, FileSpreadsheet, FileCode, Smartphone, Zap, PlusCircle, ShieldAlert } from 'lucide-react';
+import { Activity, History, AlertTriangle, ChevronRight, Clock, MapPin, ChevronDown, Download, FileSpreadsheet, FileCode, Smartphone, Zap, PlusCircle, ShieldAlert } from 'lucide-react';
 import { DamagePoint, Trip, SensorPoint } from '../types';
 import { ResponsiveContainer, YAxis, XAxis, Tooltip, AreaChart, Area, ReferenceLine } from 'recharts';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
-import { GoogleMap, Polyline, Marker, InfoWindow } from '@react-google-maps/api';
 import TripTimelineDetails from './TripTimelineDetails';
 import { TripSummaryCard } from './TripSummaryCard';
 import TripDamageVibrationTrendChart from './TripDamageVibrationTrendChart';
@@ -29,33 +28,6 @@ interface DamageLogTabProps {
   onLinkDrive?: () => Promise<any> | void;
 }
 
-const mapContainerStyle = {
-  width: '100%',
-  height: '100%',
-  borderRadius: '0.75rem'
-};
-
-const darkMapStyles = [
-  { elementType: "geometry", stylers: [{ color: "#242f3e" }] },
-  { elementType: "labels.text.stroke", stylers: [{ color: "#242f3e" }] },
-  { elementType: "labels.text.fill", stylers: [{ color: "#746855" }] },
-  { featureType: "administrative.locality", elementType: "labels.text.fill", stylers: [{ color: "#d59563" }] },
-  { featureType: "poi", elementType: "labels.text.fill", stylers: [{ color: "#d59563" }] },
-  { featureType: "poi.park", elementType: "geometry", stylers: [{ color: "#263c3f" }] },
-  { featureType: "poi.park", elementType: "labels.text.fill", stylers: [{ color: "#6b9a76" }] },
-  { featureType: "road", elementType: "geometry", stylers: [{ color: "#38414e" }] },
-  { featureType: "road", elementType: "geometry.stroke", stylers: [{ color: "#212a37" }] },
-  { featureType: "road", elementType: "labels.text.fill", stylers: [{ color: "#9ca5b3" }] },
-  { featureType: "road.highway", elementType: "geometry", stylers: [{ color: "#746855" }] },
-  { featureType: "road.highway", elementType: "geometry.stroke", stylers: [{ color: "#1f2835" }] },
-  { featureType: "road.highway", elementType: "labels.text.fill", stylers: [{ color: "#f3d19c" }] },
-  { featureType: "transit", elementType: "geometry", stylers: [{ color: "#2f3948" }] },
-  { featureType: "transit.station", elementType: "labels.text.fill", stylers: [{ color: "#d59563" }] },
-  { featureType: "water", elementType: "geometry", stylers: [{ color: "#17263c" }] },
-  { featureType: "water", elementType: "labels.text.fill", stylers: [{ color: "#515c6d" }] },
-  { featureType: "water", elementType: "labels.text.stroke", stylers: [{ color: "#17263c" }] },
-];
-
 export default function DamageLogTab({ 
   score, 
   history, 
@@ -65,33 +37,11 @@ export default function DamageLogTab({
   isRecording, 
   mapsApiKey, 
   isLoaded, 
-  loadError, 
-  authError, 
-  onOpenSettings, 
-  onUpdateTrip,
   onLogDamagePoint,
   onRequestSensorPermission,
 }: DamageLogTabProps) {
   const [expandedTripId, setExpandedTripId] = useState<string | null>(null);
   const [selectedPlotTripId, setSelectedPlotTripId] = useState<string>(() => trips[0]?.id || 'live');
-  const [selectedEvent, setSelectedEvent] = useState<{
-    type: string;
-    timestamp: number;
-    lat: number;
-    lng: number;
-    gForce?: number;
-    vibrationRms?: number;
-    speed?: number;
-    severity?: string;
-  } | null>(null);
-  const [newMarkerPos, setNewMarkerPos] = useState<{ lat: number; lng: number } | null>(null);
-  const [markerNote, setMarkerNote] = useState('');
-
-  React.useEffect(() => {
-    setSelectedEvent(null);
-    setNewMarkerPos(null);
-    setMarkerNote('');
-  }, [expandedTripId, selectedPlotTripId]);
 
   const activePlotTrip: Trip | null = React.useMemo(() => {
     if (selectedPlotTripId === 'live' && isRecording && currentTrip) {
@@ -111,30 +61,6 @@ export default function DamageLogTab({
   const latestSensor = sensorHistory.length > 0 ? sensorHistory[sensorHistory.length - 1] : null;
   const currentAccelG = latestSensor ? latestSensor.accel : 0;
   const currentVibrationRms = latestSensor?.vibrationRms ?? Math.max(0, Math.abs(currentAccelG - 0.15) * 0.45);
-
-  const handleAddMarker = (trip: Trip) => {
-    if (!newMarkerPos || !markerNote.trim()) return;
-
-    const updatedTrip: Trip = {
-      ...trip,
-      customMarkers: [
-        ...(trip.customMarkers || []),
-        { ...newMarkerPos, note: markerNote, timestamp: Date.now() }
-      ]
-    };
-
-    onUpdateTrip(updatedTrip);
-    setNewMarkerPos(null);
-    setMarkerNote('');
-  };
-
-  const handleDeleteMarker = (trip: Trip, timestamp: number) => {
-    const updatedTrip: Trip = {
-      ...trip,
-      customMarkers: (trip.customMarkers || []).filter(m => m.timestamp !== timestamp)
-    };
-    onUpdateTrip(updatedTrip);
-  };
 
   const handleExportJSON = (trip: Trip, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -181,296 +107,6 @@ export default function DamageLogTab({
     if (s < 20) return { color: 'text-car-success', stroke: '#10b981', label: 'EXCELLENT', bg: 'bg-car-success/10', border: 'border-car-success/20' };
     if (s < 50) return { color: 'text-car-warning', stroke: '#f59e0b', label: 'FAIR', bg: 'bg-car-warning/10', border: 'border-car-warning/20' };
     return { color: 'text-car-danger', stroke: '#ef4444', label: 'POOR', bg: 'bg-car-danger/10', border: 'border-car-danger/20' };
-  };
-
-  const renderRoute = (trip: Trip) => {
-    const { waypoints, events, damageHistory = [] } = trip;
-    const geoDamagePoints = damageHistory.filter(dp => typeof dp.lat === 'number' && typeof dp.lng === 'number');
-
-    if (waypoints.length < 2 && geoDamagePoints.length === 0) {
-      return (
-        <div className="flex flex-col items-center justify-center h-full text-white/30 p-4 text-center">
-          <MapPin size={24} className="mb-1 text-car-accent/60" />
-          <span className="text-[10px] uppercase font-mono">Waiting for GPS route & accelerometer damage points...</span>
-        </div>
-      );
-    }
-
-    if (authError || loadError) {
-      return (
-        <div className="flex flex-col items-center justify-center h-full text-center px-4">
-          <AlertTriangle className="text-car-danger" size={20} />
-          <span className="text-[10px] text-white/80 font-bold mt-1">Maps Error</span>
-          <span className="text-[8px] text-white/50 max-w-xs">{authError || loadError?.message || "Google Maps billing or authentication error detected."}</span>
-          {onOpenSettings && (
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="mt-1.5 px-2 py-0.5 bg-car-accent/80 hover:bg-car-accent text-white text-[9px] font-bold rounded transition-colors cursor-pointer"
-            >
-              Update in Settings
-            </button>
-          )}
-        </div>
-      );
-    }
-
-    if (!isLoaded || !mapsApiKey) {
-      return (
-        <div className="flex flex-col items-center justify-center h-full text-white/30 text-center px-4">
-          <Key size={20} />
-          <span className="text-[9px] uppercase mt-1 font-mono">Maps API Key Required</span>
-          {onOpenSettings && (
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="mt-1.5 text-[9px] text-car-accent underline cursor-pointer"
-            >
-              Configure in Settings
-            </button>
-          )}
-        </div>
-      );
-    }
-
-    const path = waypoints.length >= 2
-      ? waypoints.map(w => ({ lat: w.lat, lng: w.lng }))
-      : geoDamagePoints.map(dp => ({ lat: dp.lat!, lng: dp.lng! }));
-    const startPoint = path[0];
-    const endPoint = path[path.length - 1];
-
-    const onLoadMap = (map: google.maps.Map) => {
-      if (typeof window !== 'undefined' && window.google?.maps?.LatLngBounds && path.length > 0) {
-        const bounds = new window.google.maps.LatLngBounds();
-        path.forEach(p => bounds.extend(p));
-        geoDamagePoints.forEach(dp => bounds.extend({ lat: dp.lat!, lng: dp.lng! }));
-        map.fitBounds(bounds, { top: 24, right: 24, bottom: 24, left: 24 });
-      }
-    };
-
-    return (
-      <div className="relative w-full h-full rounded-xl overflow-hidden">
-        <GoogleMap
-          mapContainerStyle={mapContainerStyle}
-          options={{
-            styles: darkMapStyles,
-            disableDefaultUI: true,
-            gestureHandling: 'cooperative',
-          }}
-          onLoad={onLoadMap}
-          onClick={(e) => {
-            if (e.latLng) {
-              setNewMarkerPos({ lat: e.latLng.lat(), lng: e.latLng.lng() });
-            }
-          }}
-        >
-          {path.length >= 2 && (
-            <Polyline
-              path={path}
-              options={{
-                strokeColor: "#3b82f6",
-                strokeOpacity: 0.85,
-                strokeWeight: 4,
-              }}
-            />
-          )}
-          {startPoint && (
-            <Marker
-              position={startPoint}
-              icon={{
-                path: (window.google?.maps?.SymbolPath?.CIRCLE ?? 0),
-                scale: 6,
-                fillColor: "#10b981",
-                fillOpacity: 1,
-                strokeWeight: 2,
-                strokeColor: "#FFFFFF",
-              }}
-            />
-          )}
-          {endPoint && path.length > 1 && (
-            <Marker
-              position={endPoint}
-              icon={{
-                path: (window.google?.maps?.SymbolPath?.CIRCLE ?? 0),
-                scale: 6,
-                fillColor: "#38bdf8",
-                fillOpacity: 1,
-                strokeWeight: 2,
-                strokeColor: "#FFFFFF",
-              }}
-            />
-          )}
-
-          {/* Accelerometer Vibration Damage Points Plotted on Route */}
-          {geoDamagePoints.map((dp, idx) => {
-            const severityColor =
-              dp.severity === 'severe' || dp.score >= 50
-                ? '#ef4444'
-                : dp.severity === 'moderate' || dp.score >= 25
-                ? '#f59e0b'
-                : '#10b981';
-            return (
-              <Marker
-                key={dp.id || `dp-${idx}`}
-                position={{ lat: dp.lat!, lng: dp.lng! }}
-                icon={{
-                  path: (window.google?.maps?.SymbolPath?.CIRCLE ?? 0),
-                  scale: dp.severity === 'severe' ? 9 : dp.severity === 'moderate' ? 7.5 : 6,
-                  fillColor: severityColor,
-                  fillOpacity: 0.95,
-                  strokeWeight: 2,
-                  strokeColor: "#FFFFFF",
-                }}
-                onClick={() => {
-                  setSelectedEvent({
-                    type: dp.label || `Vibration Impact (${(dp.severity || 'moderate').toUpperCase()})`,
-                    timestamp: dp.timestamp,
-                    lat: dp.lat!,
-                    lng: dp.lng!,
-                    gForce: dp.gForce,
-                    vibrationRms: dp.vibrationRms,
-                    speed: dp.speed,
-                    severity: dp.severity,
-                  });
-                }}
-              />
-            );
-          })}
-
-          {events.map((event, idx) => {
-            if (!event.location) return null;
-            return (
-              <Marker
-                key={`evt-${idx}`}
-                position={{ lat: event.location.lat, lng: event.location.lng }}
-                icon={{
-                  path: (window.google?.maps?.SymbolPath?.CIRCLE ?? 0),
-                  scale: 7,
-                  fillColor: event.type === 'harsh_braking' ? '#ef4444' : event.type === 'rapid_acceleration' ? '#f59e0b' : '#a855f7',
-                  fillOpacity: 0.85,
-                  strokeWeight: 1.5,
-                  strokeColor: "#FFFFFF",
-                }}
-                onClick={() => {
-                  setSelectedEvent({
-                    type: event.type,
-                    timestamp: event.timestamp,
-                    lat: event.location!.lat,
-                    lng: event.location!.lng
-                  });
-                }}
-              />
-            );
-          })}
-
-          {/* Custom Markers */}
-          {trip.customMarkers?.map((marker, idx) => (
-            <Marker
-              key={`custom-${idx}`}
-              position={{ lat: marker.lat, lng: marker.lng }}
-              icon={{
-                path: (window.google?.maps?.SymbolPath?.BACKWARD_CLOSED_ARROW ?? 3),
-                scale: 5,
-                fillColor: "#8b5cf6",
-                fillOpacity: 1,
-                strokeWeight: 2,
-                strokeColor: "#FFFFFF",
-              }}
-              onClick={() => {
-                setSelectedEvent({
-                  type: `Note: ${marker.note}`,
-                  timestamp: marker.timestamp,
-                  lat: marker.lat,
-                  lng: marker.lng
-                });
-              }}
-            />
-          ))}
-
-          {/* New Marker Placement */}
-          {newMarkerPos && (
-            <InfoWindow
-              position={newMarkerPos}
-              onCloseClick={() => setNewMarkerPos(null)}
-            >
-              <div className="p-2 min-w-[150px]">
-                <p className="text-[10px] font-bold uppercase text-gray-500 mb-2">Add Note to Route</p>
-                <textarea
-                  autoFocus
-                  value={markerNote}
-                  onChange={(e) => setMarkerNote(e.target.value)}
-                  placeholder="Enter note..."
-                  className="w-full text-xs p-2 border rounded mb-2 text-black"
-                  rows={2}
-                />
-                <div className="flex justify-end gap-2">
-                  <button
-                    onClick={() => setNewMarkerPos(null)}
-                    className="text-[10px] uppercase font-bold text-gray-400"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    onClick={() => handleAddMarker(trip)}
-                    className="text-[10px] uppercase font-bold text-car-accent"
-                  >
-                    Save
-                  </button>
-                </div>
-              </div>
-            </InfoWindow>
-          )}
-
-          {selectedEvent && (
-            <InfoWindow
-              position={{ lat: selectedEvent.lat, lng: selectedEvent.lng }}
-              onCloseClick={() => setSelectedEvent(null)}
-              options={{
-                pixelOffset: (typeof window !== 'undefined' && window.google?.maps?.Size ? new window.google.maps.Size(0, -10) : undefined),
-              }}
-            >
-              <div className="p-1.5 text-black max-w-[210px] space-y-1">
-                <p className="text-xs font-bold uppercase tracking-tight">
-                  {selectedEvent.type.startsWith('Note:') ? 'Custom Note' : selectedEvent.type.replace(/_/g, ' ')}
-                </p>
-                {selectedEvent.type.startsWith('Note:') && (
-                  <p className="text-[10px] leading-tight">{selectedEvent.type.substring(6)}</p>
-                )}
-                {(selectedEvent.gForce !== undefined || selectedEvent.vibrationRms !== undefined) && (
-                  <div className="text-[10px] font-mono bg-gray-100 p-1.5 rounded space-y-0.5">
-                    {selectedEvent.gForce !== undefined && (
-                      <div>Peak Shock: <strong>{selectedEvent.gForce.toFixed(2)} G</strong></div>
-                    )}
-                    {selectedEvent.vibrationRms !== undefined && (
-                      <div>Vibration RMS: <strong>{selectedEvent.vibrationRms.toFixed(2)} G</strong></div>
-                    )}
-                    {selectedEvent.speed !== undefined && (
-                      <div>Vehicle Speed: <strong>{selectedEvent.speed} MPH</strong></div>
-                    )}
-                  </div>
-                )}
-                <div className="flex justify-between items-center pt-1">
-                  <p className="text-[9px] font-mono text-gray-500">
-                    {new Date(selectedEvent.timestamp).toLocaleTimeString()}
-                  </p>
-                  {selectedEvent.type.startsWith('Note:') && (
-                    <button
-                      onClick={() => {
-                        handleDeleteMarker(trip, selectedEvent.timestamp);
-                        setSelectedEvent(null);
-                      }}
-                      className="text-[9px] text-red-500 font-bold uppercase"
-                    >
-                      Delete
-                    </button>
-                  )}
-                </div>
-              </div>
-            </InfoWindow>
-          )}
-        </GoogleMap>
-      </div>
-    );
   };
 
   return (
@@ -699,17 +335,17 @@ export default function DamageLogTab({
         )}
       </div>
 
-      {/* Interactive Trip Damage Plot Map & Vibration Timeline */}
+      {/* Damage Points of Interest — Stored & Displayed in Logs Only (No Map Visualization) */}
       {activePlotTrip && (
-        <div className="glass-card p-4 rounded-2xl border border-white/10 space-y-4">
+        <div className="glass-card p-4 rounded-2xl border border-white/10 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-1.5">
                 <Zap size={14} className="text-amber-400" />
-                Trip Vibration Damage Plotter
+                Damage Points of Interest Log
               </h3>
               <p className="text-[10px] text-white/40 font-mono">
-                Geo-tagged accelerometer shock & vibration points saved for review
+                Stored locally on device — text log entries only
               </p>
             </div>
             <select
@@ -726,85 +362,48 @@ export default function DamageLogTab({
             </select>
           </div>
 
-          {/* Route Map with Plotted Damage Points */}
-          <div className="h-56 w-full bg-black/40 rounded-xl border border-white/10 overflow-hidden">
-            {renderRoute(activePlotTrip)}
-          </div>
-
-          {/* Legend */}
-          <div className="flex items-center justify-between px-1 text-[9px] font-mono text-white/50">
-            <div className="flex items-center gap-3">
-              <span className="flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 inline-block" /> Minor (&lt;1.0G)
-              </span>
-              <span className="flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full bg-amber-400 inline-block" /> Moderate (1.0–1.5G)
-              </span>
-              <span className="flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full bg-rose-500 inline-block" /> Severe (&gt;1.5G)
-              </span>
-            </div>
-            <span>Tap map pin to inspect</span>
-          </div>
-
-          {/* Saved Damage Points List for Selected Trip */}
-          {activePlotTrip.damageHistory && activePlotTrip.damageHistory.length > 0 && (
-            <div className="space-y-2 pt-1">
-              <span className="text-[9px] uppercase tracking-widest text-white/40 font-mono block">
-                Logged Accelerometer Damage Points ({activePlotTrip.damageHistory.length})
-              </span>
-              <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1 custom-scrollbar">
-                {activePlotTrip.damageHistory.map((dp, idx) => {
-                  const sev = dp.severity || (dp.score >= 50 ? 'severe' : dp.score >= 25 ? 'moderate' : 'minor');
-                  return (
-                    <div
-                      key={dp.id || idx}
-                      onClick={() => {
-                        if (typeof dp.lat === 'number' && typeof dp.lng === 'number') {
-                          setSelectedEvent({
-                            type: dp.label || `Vibration Impact (${sev.toUpperCase()})`,
-                            timestamp: dp.timestamp,
-                            lat: dp.lat,
-                            lng: dp.lng,
-                            gForce: dp.gForce,
-                            vibrationRms: dp.vibrationRms,
-                            speed: dp.speed,
-                            severity: sev,
-                          });
-                        }
-                      }}
-                      className="flex items-center justify-between p-2.5 rounded-xl bg-black/40 border border-white/5 hover:border-white/15 transition-colors cursor-pointer"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span
-                          className={cn(
-                            "w-2.5 h-2.5 rounded-full shrink-0",
-                            sev === 'severe' ? "bg-rose-500" : sev === 'moderate' ? "bg-amber-400" : "bg-emerald-400"
-                          )}
-                        />
-                        <div className="min-w-0">
-                          <p className="text-xs font-semibold text-white/90 truncate">
-                            {dp.label || `Road Vibration Spike #${idx + 1}`}
-                          </p>
-                          <p className="text-[9px] font-mono text-white/40">
-                            {new Date(dp.timestamp).toLocaleTimeString()}
-                            {dp.speed !== undefined ? ` • ${dp.speed} MPH` : ''}
-                            {typeof dp.lat === 'number' ? ` • ${dp.lat.toFixed(4)}, ${dp.lng?.toFixed(4)}` : ''}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="text-right shrink-0 ml-2">
-                        <span className="text-xs font-mono font-bold text-white block">
-                          {(dp.gForce ?? (0.5 + dp.score / 40)).toFixed(2)} G
-                        </span>
-                        <span className="text-[9px] font-mono text-white/40">
-                          RMS {(dp.vibrationRms ?? (0.15 + dp.score / 100)).toFixed(2)}G
-                        </span>
+          {activePlotTrip.damageHistory && activePlotTrip.damageHistory.length > 0 ? (
+            <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1 custom-scrollbar">
+              {activePlotTrip.damageHistory.map((dp, idx) => {
+                const sev = dp.severity || (dp.score >= 50 ? 'severe' : dp.score >= 25 ? 'moderate' : 'minor');
+                return (
+                  <div
+                    key={dp.id || idx}
+                    className="flex items-center justify-between p-2.5 rounded-xl bg-black/40 border border-white/5"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span
+                        className={cn(
+                          "w-2.5 h-2.5 rounded-full shrink-0",
+                          sev === 'severe' ? "bg-rose-500" : sev === 'moderate' ? "bg-amber-400" : "bg-emerald-400"
+                        )}
+                      />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-white/90 truncate">
+                          {dp.label || `Road Vibration Spike #${idx + 1}`}
+                        </p>
+                        <p className="text-[9px] font-mono text-white/40">
+                          {new Date(dp.timestamp).toLocaleTimeString()}
+                          {dp.speed !== undefined ? ` • ${dp.speed} MPH` : ''}
+                          {typeof dp.lat === 'number' ? ` • ${dp.lat.toFixed(4)}, ${dp.lng?.toFixed(4)}` : ''}
+                        </p>
                       </div>
                     </div>
-                  );
-                })}
-              </div>
+                    <div className="text-right shrink-0 ml-2">
+                      <span className="text-xs font-mono font-bold text-white block">
+                        {(dp.gForce ?? (0.5 + dp.score / 40)).toFixed(2)} G
+                      </span>
+                      <span className="text-[9px] font-mono text-white/40">
+                        RMS {(dp.vibrationRms ?? (0.15 + dp.score / 100)).toFixed(2)}G
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="p-4 rounded-xl bg-black/30 border border-white/5 text-center text-[10px] font-mono text-white/40">
+              No damage points logged for this trip yet.
             </div>
           )}
         </div>

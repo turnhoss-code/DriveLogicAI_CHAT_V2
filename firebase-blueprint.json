@@ -5,7 +5,7 @@
       "description": "User profile data",
       "type": "object",
       "properties": {
-        "email": { "type": "string" },
+        "email": { "type": "string", "maxLength": 256 },
         "createdAt": { "type": "number", "description": "Server timestamp" },
         "updatedAt": { "type": "number", "description": "Server timestamp" },
         "isSubscribed": { "type": "boolean" },
@@ -21,14 +21,28 @@
           "description": "Persistent memory of prior chats and conversations"
         }
       },
-      "required": ["email", "createdAt", "updatedAt"]
+      "required": ["createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Asynchronous live chat and AI assistant message stored per user",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channel": { "type": "string", "enum": ["live", "chatbot"] },
+        "sender": { "type": "string", "enum": ["user", "ai"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "timestamp": { "type": "number" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["userId", "channel", "sender", "text", "timestamp", "createdAt"]
     },
     "Trip": {
       "title": "Trip",
       "description": "Recorded driving trip",
       "type": "object",
       "properties": {
-        "userId": { "type": "string" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "startTime": { "type": "number" },
         "endTime": { "type": "number" },
         "distance": { "type": "number" },
@@ -49,9 +63,9 @@
       "description": "Maintenance task for a user's vehicle",
       "type": "object",
       "properties": {
-        "userId": { "type": "string" },
-        "name": { "type": "string" },
-        "type": { "type": "string" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 200 },
+        "type": { "type": "string", "maxLength": 100 },
         "intervalMiles": { "type": "number" },
         "intervalMonths": { "type": "number" },
         "lastCompletedMiles": { "type": "number" },
@@ -66,6 +80,10 @@
     "users/{userId}": {
       "schema": { "$ref": "#/entities/User" },
       "description": "User profiles"
+    },
+    "chat_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Per-user asynchronous live chat and chatbot messages"
     },
     "trips/{tripId}": {
       "schema": { "$ref": "#/entities/Trip" },

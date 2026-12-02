@@ -3,10 +3,9 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
-  browserPopupRedirectResolver,
   User,
 } from 'firebase/auth';
-import { initializeFirestore, setLogLevel } from 'firebase/firestore';
+import { doc, getDocFromServer, initializeFirestore, setLogLevel } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 // Silence non-fatal offline notices in sandboxed / iframe environments
@@ -14,11 +13,35 @@ setLogLevel('silent');
 
 const app = initializeApp(firebaseConfig);
 export const db = initializeFirestore(app, {
-  experimentalAutoDetectLongPolling: true,
+  experimentalForceLongPolling: true,
+  ignoreUndefinedProperties: true,
 }, firebaseConfig.firestoreDatabaseId); /* CRITICAL: The app will break without this line */
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.addScope('https://www.googleapis.com/auth/drive.file');
+
+// Non-blocking startup Firestore connectivity verification with transient retry
+async function testConnection(attempt = 0) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      if (attempt < 1) {
+        setTimeout(() => {
+          void testConnection(attempt + 1);
+        }, 1500);
+        return;
+      }
+      console.warn('Firestore connection check timed out (operating with local cache until online).');
+    }
+  }
+}
+if (typeof window !== 'undefined') {
+  void testConnection();
+}
 
 // Pre-warm the popup/redirect resolver on load so gapi.iframes and origin validation
 // are already resolved before the user clicks Sign In / Link Drive.

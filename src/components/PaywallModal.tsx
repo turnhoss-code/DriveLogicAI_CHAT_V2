@@ -126,9 +126,9 @@ export const PaywallModal: React.FC<PaywallModalProps> = ({
                   <span className="text-white/50">1 BTC ≈ ${btcSpotRate.toLocaleString()}</span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <code className="flex-1 text-[10px] font-mono text-white/80 bg-black/40 px-2.5 py-1.5 rounded-lg border border-white/10 truncate">
-                    {PAYMENT_ENDPOINTS.btcWalletAddress}
-                  </code>
+                  <span className="flex-1 text-[10px] font-mono text-white/70 bg-black/40 px-2.5 py-1.5 rounded-lg border border-white/10 truncate">
+                    Bitcoin payment address ready (click Copy)
+                  </span>
                   <button
                     type="button"
                     onClick={handleCopyBtc}
@@ -149,7 +149,7 @@ export const PaywallModal: React.FC<PaywallModalProps> = ({
                 className="p-3 rounded-2xl bg-blue-500/15 border border-blue-500/40 flex items-center justify-between text-xs font-mono text-blue-200 hover:bg-blue-500/25 transition-all"
               >
                 <span className="flex items-center gap-2 font-bold">
-                  <CreditCard size={14} /> Open PayPal Checkout (VBSW2AM4KE8N2)
+                  <CreditCard size={14} /> Open PayPal Checkout
                 </span>
                 <ExternalLink size={13} />
               </a>

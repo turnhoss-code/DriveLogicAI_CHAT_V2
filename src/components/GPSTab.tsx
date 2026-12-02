@@ -166,8 +166,6 @@ export default function GPSTab({ isRecording, trips, navigation, setNavigation, 
         location: targetLoc,
         lat: location?.lat || DEFAULT_NY_LOCATION.lat,
         lng: location?.lng || DEFAULT_NY_LOCATION.lng,
-        priorTripsSummary: formatPriorTripsSummary(trips || []),
-        harshEventsSummary: formatHarshEventsSummary(trips || []),
         telemetry: { speed, rpm },
         forceRefresh: Boolean(loc),
       });
@@ -177,7 +175,7 @@ export default function GPSTab({ isRecording, trips, navigation, setNavigation, 
     } finally {
       setIsLoadingHazards(false);
     }
-  }, [navigation.to, navigation.from, location, trips, speed, rpm]);
+  }, [navigation.to, navigation.from, location, speed, rpm]);
 
   useEffect(() => {
     loadHazards();

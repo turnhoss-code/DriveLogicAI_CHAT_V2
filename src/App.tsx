@@ -25,7 +25,7 @@ import { auth, googleProvider, db, signInWithGooglePopupSafe, getCachedAccessTok
 
 const GOOGLE_MAPS_LIBRARIES: ('places' | 'geometry')[] = ['places', 'geometry'];
 import { onAuthStateChanged, User, signOut } from 'firebase/auth';
-import { doc, setDoc, getDoc, updateDoc } from 'firebase/firestore';
+import { collection, doc, onSnapshot, query, setDoc, where } from 'firebase/firestore';
 import { handleFirestoreError, OperationType } from './lib/firestore';
 import { GoogleDriveFile, createDriveFile, listDriveFiles, deleteDriveFile, downloadDriveFile } from './services/googleDriveService';
 import { Cloud, CloudUpload, HardDrive, RotateCw, Trash2, FolderSync, Mic } from 'lucide-react';
@@ -339,54 +339,101 @@ export default function App() {
   });
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+    let unsubTrips: (() => void) | null = null;
+    let unsubUserDoc: (() => void) | null = null;
+
+    const cleanupListeners = () => {
+      if (unsubTrips) {
+        unsubTrips();
+        unsubTrips = null;
+      }
+      if (unsubUserDoc) {
+        unsubUserDoc();
+        unsubUserDoc = null;
+      }
+    };
+
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      cleanupListeners();
+
       if (currentUser) {
         setUser(currentUser);
         setIsAuthLoading(false);
-        
-        // Test firestore connection
-        try {
-          let userDoc;
-          try {
-            userDoc = await getDoc(doc(db, 'users', currentUser.uid));
-          } catch (error) {
-            if (error instanceof Error && error.message.includes('the client is offline')) {
-              console.warn("Firestore client is in offline cache mode.");
-            } else {
-              handleFirestoreError(error, OperationType.GET, `users/${currentUser.uid}`);
-            }
-            return;
-          }
 
-          if (!userDoc.exists()) {
+        const uid = currentUser.uid;
+        if (!/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) return;
+
+        // Asynchronous non-blocking Firestore user profile subscription (no personal email written or displayed)
+        const userDocRef = doc(db, 'users', uid);
+        unsubUserDoc = onSnapshot(
+          userDocRef,
+          (snap) => {
+            if (!snap.exists()) {
+              const now = Date.now();
+              void setDoc(userDocRef, {
+                createdAt: now,
+                updatedAt: now,
+                subscriptionTier: 'free',
+              }).catch((err) => {
+                try {
+                  handleFirestoreError(err, OperationType.CREATE, `users/${uid}`);
+                } catch {
+                  // Logged structurally without blocking UI
+                }
+              });
+            }
+          },
+          (err) => {
             try {
-              await setDoc(doc(db, 'users', currentUser.uid), {
-                email: currentUser.email,
-                createdAt: Date.now(),
-                updatedAt: Date.now()
-              });
-            } catch (error) {
-              handleFirestoreError(error, OperationType.CREATE, `users/${currentUser.uid}`);
-            }
-          } else {
-            const data = userDoc.data();
-            if (data.trips && Array.isArray(data.trips)) {
-              // Merge local trips and firestore trips based on IDs, preferring firestore ones
-              setTrips(prev => {
-                const existingIds = new Set(data.trips.map((t: Trip) => t.id));
-                const uniqueLocalTrips = prev.filter(t => !existingIds.has(t.id));
-                const merged = [...data.trips, ...uniqueLocalTrips].sort((a, b) => b.startTime - a.startTime);
-                return merged;
-              });
+              handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+            } catch {
+              // Logged structurally without blocking UI
             }
           }
-        } catch (error) {
-          if (error instanceof Error && error.message.includes('the client is offline')) {
-            console.warn("Firestore client is in offline cache mode.");
-          } else {
-            handleFirestoreError(error, OperationType.GET, `users/${currentUser.uid}`);
+        );
+
+        // Asynchronous real-time Firestore pull for recorded trips
+        const tripsQuery = query(collection(db, 'trips'), where('userId', '==', uid));
+        unsubTrips = onSnapshot(
+          tripsQuery,
+          (snap) => {
+            const remoteTrips: Trip[] = [];
+            snap.forEach((docSnap) => {
+              const d = docSnap.data();
+              if (d && typeof d.startTime === 'number') {
+                remoteTrips.push({
+                  id: docSnap.id,
+                  startTime: d.startTime,
+                  endTime: typeof d.endTime === 'number' ? d.endTime : undefined,
+                  distance: typeof d.distance === 'number' ? d.distance : 0,
+                  events: Array.isArray(d.events) ? d.events : [],
+                  damageHistory: [],
+                  waypoints: [],
+                  averageDamageScore: 0,
+                });
+              }
+            });
+            if (remoteTrips.length > 0) {
+              remoteTrips.sort((a, b) => b.startTime - a.startTime);
+              setTrips((prev) => {
+                const byId = new Map<string, Trip>();
+                prev.forEach((t) => byId.set(t.id, t));
+                remoteTrips.forEach((rt) => {
+                  const existing = byId.get(rt.id);
+                  byId.set(rt.id, existing ? { ...rt, damageHistory: existing.damageHistory || [], averageDamageScore: existing.averageDamageScore } : rt);
+                });
+                return Array.from(byId.values()).sort((a, b) => b.startTime - a.startTime).slice(0, 60);
+              });
+            }
+          },
+          (err) => {
+            try {
+              handleFirestoreError(err, OperationType.LIST, 'trips');
+            } catch {
+              // Logged structurally without blocking UI
+            }
           }
-        }
+        );
       } else {
         setUser(prev => (prev && (prev as any).isDemo) ? prev : null);
         setIsAuthLoading(false);
@@ -394,7 +441,10 @@ export default function App() {
         setGoogleAccessToken(null);
       }
     });
-    return () => unsubscribe();
+    return () => {
+      cleanupListeners();
+      unsubscribe();
+    };
   }, []);
 
   // Auto-detect and reconnect previously authorized ELM327 BLE modules on startup
@@ -619,27 +669,12 @@ export default function App() {
   }, [isRecording]);
 
   useEffect(() => {
-    localStorage.setItem('ztcd_trips', JSON.stringify(trips));
-    
-    // Sync to Firestore if user is authenticated (skip for local Demo Mode)
-    if (user && !(user as any).isDemo && !isAuthLoading && trips.length > 0) {
-      updateDoc(doc(db, 'users', user.uid), {
-        trips: trips,
-        updatedAt: Date.now()
-      }).catch(err => {
-        if (err.code === 'not-found' || (err instanceof Error && err.message.includes('not found'))) {
-          setDoc(doc(db, 'users', user.uid), {
-            email: user.email,
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-            trips: trips
-          }, { merge: true }).catch((e) => console.warn("Could not create user trips doc", e));
-        } else {
-          console.warn("Could not sync trips to Firestore:", err?.message || err);
-        }
-      });
+    try {
+      localStorage.setItem('ztcd_trips', JSON.stringify(trips));
+    } catch {
+      // ignore local storage quota errors
     }
-  }, [trips, user, isAuthLoading]);
+  }, [trips]);
 
   useEffect(() => {
     localStorage.setItem('ztcd_mileage', totalMileage.toString());
@@ -674,6 +709,27 @@ export default function App() {
     setIsRecording(false);
     setCurrentTrip(null);
     setCompletedTripForSummary(finishedTrip);
+
+    // Fire-and-forget asynchronous Firestore trip save (lightweight payload, never blocks UI)
+    const uid = auth.currentUser?.uid;
+    if (uid && /^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {
+      const safeTripId = String(finishedTrip.id || `trip_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+      const createdAt = finishedTrip.startTime > 0 ? finishedTrip.startTime : Date.now();
+      void setDoc(doc(db, 'trips', safeTripId), {
+        userId: uid,
+        startTime: createdAt,
+        endTime: finishedTrip.endTime || Date.now(),
+        distance: Number(finishedTrip.distance || 0),
+        events: Array.isArray(finishedTrip.events) ? finishedTrip.events.slice(0, 200) : [],
+        createdAt,
+      }).catch((err) => {
+        try {
+          handleFirestoreError(err, OperationType.CREATE, `trips/${safeTripId}`);
+        } catch {
+          // Logged via structured FirestoreErrorInfo without interrupting UI
+        }
+      });
+    }
   };
 
   const tabs = [

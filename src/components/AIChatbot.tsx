@@ -3,9 +3,8 @@ import { Send, Bot, User, Sparkles, MapIcon, Search, Volume2, VolumeX, X } from 
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
 import Markdown from 'react-markdown';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { db } from '../firebase';
 import { speakWithEclipseTTS, resetAudioPlayback } from '../lib/audioUtils';
+import { subscribeToChatHistory, savePersistentMessage } from '../lib/chatMemory';
 
 export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClose: () => void, userId?: string }) {
   const defaultMessage = {
@@ -21,9 +20,10 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [userLatLng, setUserLatLng] = useState<{ latitude: number; longitude: number } | undefined>(undefined);
-  const [modelType, setModelType] = useState<'gemini-4-argon' | 'gemini-3.8-flash' | 'gemini-3.1-flash-lite'>('gemini-3.8-flash');
+  const [modelType, setModelType] = useState<'gemini-3.1-flash-lite' | 'gemini-4-hydrogen' | 'gemini-4-neon' | 'gemini-4-carbon'>('gemini-3.1-flash-lite');
   const [role, setRole] = useState<'General Assistant' | 'Mechanic' | 'Navigator' | 'Telemetry'>('General Assistant');
   const [interactionId, setInteractionId] = useState<string | undefined>(undefined);
+  const [latencyMs, setLatencyMs] = useState<number | null>(null);
   
   const endOfMessagesRef = useRef<HTMLDivElement>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -39,27 +39,22 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
 
   useEffect(() => {
     endOfMessagesRef.current?.scrollIntoView({ behavior: 'smooth' });
-    
-    // Sync to Firestore whenever messages change, as long as it's not just the default
-    if (userId && messages.length > 1) {
-      setDoc(doc(db, 'users', userId), { chatHistory: messages }, { merge: true }).catch((err) => {
-        console.warn('Could not sync chat history to Firestore:', err?.message || err);
-      });
-    }
-  }, [messages, userId]);
+  }, [messages]);
 
+  // Asynchronously pull & subscribe to Firestore chatbot messages (cache-first, zero render blocking)
   useEffect(() => {
-    if (userId) {
-      getDoc(doc(db, 'users', userId)).then(docSnap => {
-        if (docSnap.exists() && docSnap.data().chatHistory) {
-          setMessages(docSnap.data().chatHistory);
-        }
-      }).catch((err) => {
-        console.warn('Could not load chat history from Firestore:', err?.message || err);
-      });
-    } else {
-      setMessages([defaultMessage]);
+    let receivedAny = false;
+    const unsubscribe = subscribeToChatHistory(userId, 'chatbot', (history) => {
+      if (history.length > 0) {
+        receivedAny = true;
+        setMessages(history.map((m) => ({ role: m.sender, text: m.text })));
+      }
+    });
+    if (!receivedAny) {
+      setMessages((prev) => (prev.length > 0 ? prev : [defaultMessage]));
     }
+    return () => unsubscribe();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userId]);
 
   const speakReplyWithEclipse = async (text: string) => {
@@ -90,11 +85,16 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
   const handleSend = async () => {
     if (!input.trim() || isLoading) return;
     const userMessage = input.trim();
+    const priorHistory = messages;
     setInput('');
+    setLatencyMs(null);
+    const t0 = performance.now();
     
-    // Add user message to history
-    setMessages(prev => [...prev, { role: 'user', text: userMessage }]);
+    // Add user message and immediate streaming placeholder in one frame
+    setMessages(prev => [...prev, { role: 'user', text: userMessage }, { role: 'ai', text: '' }]);
     setIsLoading(true);
+    // Fire-and-forget asynchronous Firestore save (never blocks streaming request)
+    void savePersistentMessage({ sender: 'user', text: userMessage }, userId, 'chatbot');
 
     try {
       const response = await fetch('/api/gemini/chat', {
@@ -102,7 +102,7 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: userMessage,
-          history: messages,
+          history: priorHistory.slice(-6),
           previousInteractionId: interactionId,
           useAntigravity,
           useSearch,
@@ -115,7 +115,11 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
 
       if (!response.ok) {
         const errorText = await response.text();
-        setMessages(prev => [...prev, { role: 'ai', text: `Error: ${errorText}` }]);
+        setMessages(prev => {
+          const next = [...prev];
+          next[next.length - 1] = { role: 'ai', text: `Error: ${errorText}` };
+          return next;
+        });
         setIsLoading(false);
         return;
       }
@@ -125,32 +129,44 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
         setInteractionId(newInteractionId);
       }
 
-      setMessages(prev => [...prev, { role: 'ai', text: '' }]);
-      setIsLoading(false);
-
       const reader = response.body?.getReader();
       const decoder = new TextDecoder();
       let aiResponse = '';
+      let recordedFirstChunk = false;
 
       if (reader) {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          if (!recordedFirstChunk) {
+            recordedFirstChunk = true;
+            setLatencyMs(Math.max(1, Math.round(performance.now() - t0)));
+            setIsLoading(false);
+          }
           const chunk = decoder.decode(value, { stream: true });
           aiResponse += chunk;
           setMessages(prev => {
             const newMsgs = [...prev];
-            newMsgs[newMsgs.length - 1].text = aiResponse;
+            newMsgs[newMsgs.length - 1] = { role: 'ai', text: aiResponse };
             return newMsgs;
           });
         }
       }
+      setIsLoading(false);
 
-      if (aiResponse.trim() && voiceEnabled) {
-        speakReplyWithEclipse(aiResponse);
+      if (aiResponse.trim()) {
+        // Fire-and-forget async Firestore persistence + parallel Eclipse TTS
+        void savePersistentMessage({ sender: 'ai', text: aiResponse.trim() }, userId, 'chatbot');
+        if (voiceEnabled) {
+          void speakReplyWithEclipse(aiResponse);
+        }
       }
     } catch (err: any) {
-      setMessages(prev => [...prev, { role: 'ai', text: `Error: ${err.message}` }]);
+      setMessages(prev => {
+        const next = [...prev];
+        next[next.length - 1] = { role: 'ai', text: `Error: ${err.message}` };
+        return next;
+      });
       setIsLoading(false);
     }
   };
@@ -176,9 +192,14 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
                   <span className="px-1.5 py-0.5 rounded-full text-[9px] font-mono font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
                     Eclipse Voice
                   </span>
+                  {latencyMs !== null && (
+                    <span className="px-1.5 py-0.5 rounded-full text-[9px] font-mono font-bold bg-cyan-500/20 text-cyan-300 border border-cyan-500/40">
+                      {latencyMs}ms
+                    </span>
+                  )}
                 </div>
                 <p className="text-[10px] text-emerald-400/80 font-mono">
-                  {isSpeaking ? 'Eclipse Speaking...' : 'General Assistant • Google Search Grounded'}
+                  {isSpeaking ? 'Eclipse Speaking...' : `${role} • Real-Time Stream`}
                 </p>
               </div>
             </div>
@@ -227,24 +248,20 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
                   {msg.role === 'user' ? <User className="w-4 h-4" /> : <Bot className="w-4 h-4" />}
                 </div>
                 <div className={cn("px-4 py-3 rounded-2xl max-w-[82%]", msg.role === 'user' ? 'bg-car-accent text-white rounded-tr-sm' : 'bg-white/5 text-white/90 rounded-tl-sm border border-white/10')}>
-                  <div className="markdown-body text-xs sm:text-sm leading-relaxed">
-                    <Markdown>{msg.text}</Markdown>
-                  </div>
+                  {msg.role === 'ai' && !msg.text && isLoading ? (
+                    <div className="flex items-center gap-1.5 py-1">
+                      <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-bounce" />
+                      <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-bounce delay-75" />
+                      <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-bounce delay-150" />
+                    </div>
+                  ) : (
+                    <div className="markdown-body text-xs sm:text-sm leading-relaxed">
+                      <Markdown>{msg.text}</Markdown>
+                    </div>
+                  )}
                 </div>
               </div>
             ))}
-            {isLoading && (
-              <div className="flex items-start gap-3">
-                <div className="w-8 h-8 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center shrink-0">
-                  <Bot className="w-4 h-4" />
-                </div>
-                <div className="px-4 py-3 rounded-2xl bg-white/5 text-white/90 rounded-tl-sm flex items-center gap-2">
-                  <div className="w-2 h-2 rounded-full bg-emerald-400 animate-bounce" />
-                  <div className="w-2 h-2 rounded-full bg-emerald-400 animate-bounce delay-75" />
-                  <div className="w-2 h-2 rounded-full bg-emerald-400 animate-bounce delay-150" />
-                </div>
-              </div>
-            )}
             <div ref={endOfMessagesRef} />
           </div>
 
@@ -257,9 +274,10 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
                   onChange={(e) => setModelType(e.target.value as any)}
                   className="bg-black/40 border border-white/10 rounded-lg px-2 py-1.5 text-white/80 focus:outline-none focus:border-car-accent transition-colors text-[11px]"
                 >
-                  <option value="gemini-3.8-flash">DriveLogic (3.8 Flash + Search)</option>
-                  <option value="gemini-4-argon">Deep Reasoning (4 Argon)</option>
-                  <option value="gemini-3.1-flash-lite">Fast Response (3.1 Lite)</option>
+                  <option value="gemini-3.1-flash-lite">Fast Response (3.1 Flash Lite)</option>
+                  <option value="gemini-4-hydrogen">General & Search (4 Hydrogen)</option>
+                  <option value="gemini-4-neon">Complex Interactive (4 Neon)</option>
+                  <option value="gemini-4-carbon">Deep Reasoning (4 Carbon)</option>
                 </select>
                 <select 
                   value={role}

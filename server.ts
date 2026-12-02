@@ -4,7 +4,7 @@ import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import { WebSocketServer, WebSocket } from "ws";
-import { GoogleGenAI, LiveServerMessage, Modality, Type } from "@google/genai";
+import { GoogleGenAI, LiveServerMessage, Modality, ThinkingLevel, Type } from "@google/genai";
 import dotenv from "dotenv";
 dotenv.config({ override: true });
 
@@ -642,7 +642,7 @@ async function generateEclipseVoiceAudio(ai: GoogleGenAI | null, text: string, c
     .replace(/[*#_`~]/g, '')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .trim()
-    .slice(0, 600);
+    .slice(0, 2000);
   if (!cleanText) return null;
 
   const cached = ttsAudioCache.get(cleanText);
@@ -688,10 +688,8 @@ async function generateEclipseVoiceAudio(ai: GoogleGenAI | null, text: string, c
       if (!base64Audio) continue;
 
       const buf = Buffer.from(base64Audio, "base64");
-      const pcmBuf =
-        buf.length > 44 && buf.toString("ascii", 0, 4) === "RIFF"
-          ? buf.subarray(44)
-          : buf;
+      const pcmBuf = extractAndCleanPcm16(buf);
+      if (!pcmBuf || pcmBuf.length === 0) continue;
       const pcmBase64 = pcmBuf.toString("base64");
       if (ttsAudioCache.size > 100) {
         const firstKey = ttsAudioCache.keys().next().value;
@@ -707,17 +705,189 @@ async function generateEclipseVoiceAudio(ai: GoogleGenAI | null, text: string, c
   return null;
 }
 
-function enforceThreeWordLimit(text: string): string {
+/**
+ * Low-latency streaming TTS using gemini-3.8-flash-lite-tts generateContentStream.
+ * Emits raw 24kHz L16 PCM chunks as soon as they arrive so first-audio latency drops to ~350ms.
+ */
+async function streamEclipseVoiceAudio(
+  ai: GoogleGenAI | null,
+  text: string,
+  onPcmChunk: (base64Pcm: string) => void,
+  isCancelled: () => boolean,
+  customApiKey?: string
+): Promise<boolean> {
+  const cleanText = String(text || '')
+    .replace(/---[\s\S]*$/g, '')
+    .replace(/[*#_`~]/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .trim()
+    .slice(0, 2000);
+  if (!cleanText || isCancelled()) return false;
+
+  const cached = ttsAudioCache.get(cleanText);
+  if (cached) {
+    if (!isCancelled()) onPcmChunk(cached);
+    return true;
+  }
+
+  const candidateKeys = getAllCandidateKeys(customApiKey || (ai as any)?.__apiKey);
+  const clientsToTry: GoogleGenAI[] = [];
+  if (ai) clientsToTry.push(ai);
+  for (const k of candidateKeys) {
+    if (!ai || (ai as any).__apiKey !== k) {
+      clientsToTry.push(createGenAIForKey(k));
+    }
+  }
+
+  for (const client of clientsToTry) {
+    if (isCancelled()) return false;
+    try {
+      const responseStream = await client.models.generateContentStream({
+        model: "gemini-3.8-flash-lite-tts",
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: cleanText,
+                speechMetadata: {
+                  style: "Warm, natural, expressive female co-pilot voice named Eclipse, conversational and friendly, never robotic",
+                },
+              } as any,
+            ],
+          },
+        ],
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: "Kore" },
+            },
+          },
+        },
+      });
+
+      let emitted = false;
+      for await (const chunk of responseStream) {
+        if (isCancelled()) return emitted;
+        const data = chunk.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        if (data) {
+          emitted = true;
+          onPcmChunk(data);
+        }
+      }
+      if (emitted) return true;
+    } catch {
+      // Try next candidate key
+    }
+  }
+
+  return false;
+}
+
+function extractAndCleanPcm16(rawBuf: Buffer): Buffer {
+  // 1. Parse exact RIFF/WAVE 'data' chunk so trailing metadata bytes never leak as static
+  let pcm = rawBuf;
+  if (
+    rawBuf.length > 44 &&
+    rawBuf.toString("ascii", 0, 4) === "RIFF" &&
+    rawBuf.toString("ascii", 8, 12) === "WAVE"
+  ) {
+    let offset = 12;
+    let found = false;
+    while (offset + 8 <= rawBuf.length) {
+      const id = rawBuf.toString("ascii", offset, offset + 4);
+      const chunkSize = rawBuf.readUInt32LE(offset + 4);
+      const dataStart = offset + 8;
+      if (id === "data") {
+        pcm = rawBuf.subarray(dataStart, Math.min(rawBuf.length, dataStart + chunkSize));
+        found = true;
+        break;
+      }
+      offset = dataStart + chunkSize + (chunkSize % 2);
+    }
+    if (!found) {
+      pcm = rawBuf.subarray(44);
+    }
+  }
+
+  const sampleCount = Math.floor(pcm.length / 2);
+  if (sampleCount <= 0) return Buffer.alloc(0);
+
+  const sampleRate = 24000;
+  const samples = new Float32Array(sampleCount);
+  let sum = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const val = pcm.readInt16LE(i * 2) / 0x8000;
+    samples[i] = val;
+    sum += val;
+  }
+
+  // 2. Remove DC offset
+  const mean = sum / sampleCount;
+  for (let i = 0; i < sampleCount; i++) {
+    samples[i] -= mean;
+  }
+
+  // 3. Trim trailing silence and broadband static hiss (10ms frames)
+  const frameSize = 240; // 10ms @ 24kHz
+  let endSample = sampleCount;
+  let cursor = sampleCount;
+  while (cursor > frameSize) {
+    const frameStart = Math.max(0, cursor - frameSize);
+    const frameLen = cursor - frameStart;
+    let fSq = 0;
+    let fCross = 0;
+    for (let i = frameStart; i < cursor; i++) {
+      const s = samples[i];
+      fSq += s * s;
+      if (i > frameStart && ((s >= 0 && samples[i - 1] < 0) || (s < 0 && samples[i - 1] >= 0))) {
+        fCross++;
+      }
+    }
+    const fRms = Math.sqrt(fSq / frameLen);
+    const fZcr = fCross / frameLen;
+    if (fRms < 0.015 || (fRms < 0.045 && fZcr > 0.32)) {
+      cursor = frameStart;
+      endSample = cursor;
+    } else {
+      break;
+    }
+  }
+
+  // Keep brief 25ms release tail after the final spoken syllable
+  endSample = Math.min(sampleCount, endSample + Math.floor(sampleRate * 0.025));
+  if (endSample <= 0) return Buffer.alloc(0);
+
+  // 4. Apply smooth raised-cosine fade-in (5ms) and fade-out (45ms) so speech terminates silently
+  const fadeIn = Math.min(Math.floor(sampleRate * 0.005), Math.floor(endSample / 4));
+  for (let i = 0; i < fadeIn; i++) {
+    samples[i] *= 0.5 * (1 - Math.cos((Math.PI * i) / fadeIn));
+  }
+
+  const fadeOut = Math.min(Math.floor(sampleRate * 0.045), Math.floor(endSample / 3));
+  for (let i = 0; i < fadeOut; i++) {
+    const idx = endSample - 1 - i;
+    samples[idx] *= 0.5 * (1 - Math.cos((Math.PI * i) / fadeOut));
+  }
+  samples[endSample - 1] = 0;
+
+  const out = Buffer.allocUnsafe(endSample * 2);
+  for (let i = 0; i < endSample; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    out.writeInt16LE(Math.round(clamped < 0 ? clamped * 0x8000 : clamped * 0x7FFF), i * 2);
+  }
+  return out;
+}
+
+function formatResponseText(text: string): string {
   const cleaned = String(text || '')
     .replace(/---[\s\S]*$/g, '')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/[*#_`~"]/g, '')
+    .replace(/[*#_`~]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!cleaned) return 'DriveLogic ready.';
-  const sentences = cleaned.split(/(?<=[.!?])\s+/).filter(Boolean);
-  if (sentences.length <= 2) return cleaned;
-  return sentences.slice(0, 2).join(' ');
+  return cleaned || 'DriveLogic ready.';
 }
 
 function isPureWakeWordPhrase(text: string): boolean {
@@ -727,6 +897,84 @@ function isPureWakeWordPhrase(text: string): boolean {
     .trim()
     .toLowerCase();
   return /^(?:(?:hey|hi|hello|ok|okay|yo)\s+)?(?:drive|driver)\s*logic$/.test(cleaned);
+}
+
+function matchInstantAutomotiveCommand(text: string, contextData: any): { text: string; functionCalls?: any[] } | null {
+  const lower = String(text || '').toLowerCase().trim();
+  if (!lower || lower.length > 90) return null;
+
+  if (isPureWakeWordPhrase(lower)) {
+    return { text: "DriveLogic ready." };
+  }
+  if (/^(?:open|show)\s+settings?$|^settings?$/.test(lower)) {
+    return { text: "Opening settings.", functionCalls: [{ name: 'controlSettings', args: { action: 'open' } }] };
+  }
+  if (/^(?:close|hide)\s+settings?$/.test(lower)) {
+    return { text: "Closing settings.", functionCalls: [{ name: 'controlSettings', args: { action: 'close' } }] };
+  }
+  if (/^(?:simulation\s+on|start\s+simulation|enable\s+simulation)$/.test(lower)) {
+    return { text: "Simulation on.", functionCalls: [{ name: 'toggleSimulation', args: { enabled: true } }] };
+  }
+  if (/^(?:simulation\s+off|stop\s+simulation|disable\s+simulation)$/.test(lower)) {
+    return { text: "Simulation off.", functionCalls: [{ name: 'toggleSimulation', args: { enabled: false } }] };
+  }
+  if (/^(?:start\s+recording|start\s+trip|start\s+logging)$/.test(lower)) {
+    return { text: "Recording started.", functionCalls: [{ name: 'toggleRecording', args: { action: 'start' } }] };
+  }
+  if (/^(?:stop\s+recording|stop\s+trip|end\s+trip|finish\s+trip)$/.test(lower)) {
+    return { text: "Recording stopped.", functionCalls: [{ name: 'toggleRecording', args: { action: 'stop' } }] };
+  }
+  if (/^(?:expand\s+map|open\s+map)$/.test(lower)) {
+    return { text: "Map expanded.", functionCalls: [{ name: 'setNavigation', args: { mapExpanded: true } }] };
+  }
+  if (/^(?:minimize\s+map|close\s+map)$/.test(lower)) {
+    return { text: "Map minimized.", functionCalls: [{ name: 'setNavigation', args: { mapExpanded: false } }] };
+  }
+  if (/^(?:log\s+pothole|mark\s+pothole|log\s+damage)$/.test(lower)) {
+    return {
+      text: "Pothole logged.",
+      functionCalls: [{ name: 'logDamagePoint', args: { severity: 'moderate', label: 'Voice-Reported Road Impact' } }]
+    };
+  }
+  if (/^(?:what(?:'s|\s+is)\s+my\s+speed|current\s+speed|how\s+fast\s+am\s+i\s+going|speed)$/.test(lower)) {
+    const speedMph = contextData?.speed ? Math.round(contextData.speed * 0.621371) : 0;
+    return { text: `Current speed is ${speedMph} MPH.` };
+  }
+  if (/^(?:what(?:'s|\s+is)\s+my\s+rpm|current\s+rpm|rpm)$/.test(lower)) {
+    const rpm = contextData?.rpm || 0;
+    return { text: `Engine is at ${rpm} RPM.` };
+  }
+  if (/^(?:battery\s+voltage|check\s+battery|voltage)$/.test(lower)) {
+    const volts = contextData?.voltage ? Number(contextData.voltage).toFixed(1) : '14.2';
+    return { text: `Battery charging system is at ${volts} volts.` };
+  }
+  if (/^(?:coolant\s+temp|coolant\s+temperature|engine\s+temp)$/.test(lower)) {
+    const tempF = contextData?.coolantTemp ? Math.round((contextData.coolantTemp * 9/5) + 32) : 194;
+    return { text: `Coolant temperature is ${tempF}°F.` };
+  }
+  return null;
+}
+
+async function prewarmTtsAudioCache() {
+  const ai = getGenAI();
+  if (!ai) return;
+  const commonPhrases = [
+    "DriveLogic ready.",
+    "Opening settings.",
+    "Closing settings.",
+    "Recording started.",
+    "Recording stopped.",
+    "Simulation on.",
+    "Simulation off.",
+    "Map expanded.",
+    "Map minimized.",
+    "Pothole logged."
+  ];
+  for (const phrase of commonPhrases) {
+    if (!ttsAudioCache.has(phrase)) {
+      await generateEclipseVoiceAudio(ai, phrase).catch(() => null);
+    }
+  }
 }
 
 function handleAutomotiveCommandFallback(text: string, contextData: any) {
@@ -1090,39 +1338,16 @@ async function startServer() {
     res.json({ audio: pcmBase64, voice: "Eclipse (Kore)" });
   });
 
-  // Startup Greeting Endpoint powered by Gemini 3.8 Flash + Eclipse (Kore) Natural Voice
+  // Startup Greeting Endpoint powered by cached Eclipse (Kore) Natural Voice for instant async wake-word response
   const DEFAULT_STARTUP_GREETING = "DriveLogic ready.";
   app.post("/api/v1/startup-greeting", async (req, res) => {
     const customApiKey = (req.headers['x-gemini-api-key'] as string) || req.body?.apiKey;
-    let greetingText = DEFAULT_STARTUP_GREETING;
-
-    try {
-      const resp = await generateContentWithFailover(customApiKey, {
-        model: "gemini-3.8-flash",
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                text: "Say your 2-word startup greeting: \"DriveLogic ready.\""
-              }
-            ]
-          }
-        ],
-        config: {
-          systemInstruction: "You are DriveLogic (Eclipse voice). CRITICAL: Respond in NO MORE THAN 3 WORDS. Output only: DriveLogic ready."
-        }
-      });
-      if (resp?.text && resp.text.trim()) {
-        greetingText = enforceThreeWordLimit(resp.text.trim().replace(/^["']|["']$/g, ''));
-      }
-    } catch {
-      greetingText = DEFAULT_STARTUP_GREETING;
-    }
-
-    greetingText = enforceThreeWordLimit(greetingText);
-    const ai = getGenAI(customApiKey);
-    const audioBase64 = await generateEclipseVoiceAudio(ai, greetingText, customApiKey);
+    const includeAudio = req.body?.includeAudio !== false;
+    const greetingText = DEFAULT_STARTUP_GREETING;
+    const ai = includeAudio ? getGenAI(customApiKey) : null;
+    const audioBase64 = includeAudio && ai
+      ? await generateEclipseVoiceAudio(ai, greetingText, customApiKey)
+      : null;
     res.json({
       text: greetingText,
       audio: audioBase64,
@@ -1141,7 +1366,8 @@ async function startServer() {
 
   app.post("/api/v1/cmd", async (req, res) => {
     const customApiKey = (req.headers['x-gemini-api-key'] as string) || req.body?.apiKey;
-    const { text, history, contextData, model: requestedModel, role: requestedRole, useSearch, useMaps, latLng } = req.body;
+    const { text, history, contextData, model: requestedModel, role: requestedRole, useSearch, useMaps, latLng, includeAudio } = req.body;
+    const shouldGenerateAudio = includeAudio !== false;
 
     let selectedModel = "gemini-3.8-flash";
     if (requestedModel === "gemini-4-argon" || requestedModel === "gemini-3.1-pro-preview" || requestedModel === "pro" || requestedModel === "complex") {
@@ -1152,18 +1378,26 @@ async function startServer() {
 
     const activeRole = requestedRole || (selectedModel === "gemini-4-argon" ? "diagnostics" : "general");
 
-    if (isPureWakeWordPhrase(text)) {
-      const greetingText = "DriveLogic ready.";
-      const activeAi = getGenAI(customApiKey);
-      const audioBase64 = await generateEclipseVoiceAudio(activeAi, greetingText, customApiKey);
-      return res.json({ text: greetingText, audio: audioBase64, model: selectedModel, role: activeRole });
+    const instantMatch = matchInstantAutomotiveCommand(text, contextData);
+    if (instantMatch) {
+      const activeAi = shouldGenerateAudio ? getGenAI(customApiKey) : null;
+      const audioBase64 = shouldGenerateAudio && activeAi
+        ? await generateEclipseVoiceAudio(activeAi, instantMatch.text, customApiKey)
+        : null;
+      return res.json({
+        text: instantMatch.text,
+        functionCalls: instantMatch.functionCalls,
+        audio: audioBase64,
+        model: selectedModel,
+        role: activeRole
+      });
     }
 
     try {
       const ai = getGenAI(customApiKey);
       if (!ai) {
         const fallback = handleAutomotiveCommandFallback(text, contextData);
-        return res.json({ ...fallback, text: enforceThreeWordLimit(fallback.text), model: selectedModel, role: activeRole });
+        return res.json({ ...fallback, text: formatResponseText(fallback.text), model: selectedModel, role: activeRole });
       }
 
       const lowerText = String(text || '').toLowerCase();
@@ -1193,12 +1427,12 @@ async function startServer() {
         toolConfig = { includeServerSideToolInvocations: true };
       }
 
-      const systemInstruction = `You are DriveLogic (Eclipse voice), a hands-free automotive assistant and voice controller.
-MANDATORY OPERATING RULES:
-1. CRITICAL: Provide concise, clear answers (1 to 2 natural sentences max) suitable for driving.
+      const systemInstruction = `You are DriveLogic (Eclipse voice), a helpful hands-free automotive assistant and voice controller.
+OPERATING GUIDELINES:
+1. Give clear, natural, standard-length conversational responses tailored to the driver's question—brief for simple confirmations and thorough when explaining diagnostics, repairs, routes, or general questions.
 2. ONLY speak Waze, 911 CAD dispatch, and Crime Radar data UPON REQUEST from the driver. Never volunteer unsolicited Waze or Crime Radar alerts.
-3. Use Google Search to verify facts, diagnostics, weather, or answers, then summarize concisely.
-4. Whenever the user asks to switch tabs, open/close settings, connect ELM327 BLE/USB, run diagnostics, start/stop trip recording, toggle simulation, log a pothole/damage point, set navigation, expand/minimize the map, filter road hazards, manage maintenance tasks, or back up to Google Drive, ALWAYS invoke the matching function declaration tool and reply concisely.`;
+3. Use Google Search when needed to verify current facts, diagnostics, weather, or answers, then present a helpful explanation.
+4. Whenever the user asks to switch tabs, open/close settings, connect ELM327 BLE/USB, run diagnostics, start/stop trip recording, toggle simulation, log a pothole/damage point, set navigation, expand/minimize the map, filter road hazards, manage maintenance tasks, or back up to Google Drive, ALWAYS invoke the matching function declaration tool and confirm clearly.`;
 
       const formattedHistory = Array.isArray(history)
         ? history.map((msg: any) => ({
@@ -1252,46 +1486,69 @@ MANDATORY OPERATING RULES:
         functionCalls = fallback.functionCalls;
       }
 
-      responseText = enforceThreeWordLimit(responseText || 'Done.');
-      const activeAi = getGenAI(customApiKey);
-      const audioBase64 = responseText ? await generateEclipseVoiceAudio(activeAi, responseText, customApiKey) : null;
+      responseText = formatResponseText(responseText || 'Done.');
+      const activeAi = shouldGenerateAudio ? getGenAI(customApiKey) : null;
+      const audioBase64 = shouldGenerateAudio && responseText && activeAi
+        ? await generateEclipseVoiceAudio(activeAi, responseText, customApiKey)
+        : null;
       res.json({ text: responseText, functionCalls, sources: webSources, audio: audioBase64, model: selectedModel, role: activeRole });
     } catch (e: any) {
       const fallback = handleAutomotiveCommandFallback(text, contextData);
-      const clampedText = enforceThreeWordLimit(fallback.text);
-      const activeAi = getGenAI(customApiKey);
-      const audioBase64 = clampedText ? await generateEclipseVoiceAudio(activeAi, clampedText, customApiKey) : null;
-      res.json({ ...fallback, text: clampedText, audio: audioBase64, model: selectedModel, role: activeRole });
+      const formattedText = formatResponseText(fallback.text);
+      const activeAi = shouldGenerateAudio ? getGenAI(customApiKey) : null;
+      const audioBase64 = shouldGenerateAudio && formattedText && activeAi
+        ? await generateEclipseVoiceAudio(activeAi, formattedText, customApiKey)
+        : null;
+      res.json({ ...fallback, text: formattedText, audio: audioBase64, model: selectedModel, role: activeRole });
     }
   });
 
-  // Streaming & Search-Grounded endpoint for DriveLogic Chat (AIChatbot)
+  // Zero-Latency Streaming & Search-Grounded endpoint for DriveLogic Chat (AIChatbot)
   app.post("/api/gemini/chat", async (req, res) => {
     const customApiKey = (req.headers['x-gemini-api-key'] as string) || req.body?.apiKey;
     const { message, history, modelType, role, useSearch, useMaps, latLng } = req.body;
-    let model = (modelType === "gemini-4-argon" || modelType === "gemini-3.1-pro-preview" || modelType === "pro" || modelType === "complex")
-      ? "gemini-4-argon"
-      : "gemini-3.8-flash";
+
+    let requestedModel = "gemini-3.1-flash-lite";
+    if (modelType === "gemini-4-carbon" || modelType === "gemini-4-argon" || modelType === "pro" || modelType === "complex") {
+      requestedModel = "gemini-4-carbon";
+    } else if (modelType === "gemini-4-neon") {
+      requestedModel = "gemini-4-neon";
+    } else if (modelType === "gemini-4-hydrogen" || modelType === "gemini-3.8-flash") {
+      requestedModel = "gemini-4-hydrogen";
+    } else if (modelType === "gemini-3.1-flash-lite") {
+      requestedModel = "gemini-3.1-flash-lite";
+    }
 
     res.setHeader("Content-Type", "text/plain; charset=utf-8");
     res.setHeader("Transfer-Encoding", "chunked");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
 
-    let systemInstruction = `You are DriveLogic (Eclipse voice), a hands-free automotive assistant.
-MANDATORY RULES:
-1. CRITICAL: Respond in NO MORE THAN 3 WORDS. Maximum 3 words total. Never exceed 3 words.
-2. Search the web if needed, then answer in 3 words or fewer.`;
+    const instantMatch = matchInstantAutomotiveCommand(String(message || ''), {});
+    if (instantMatch) {
+      res.write(instantMatch.text);
+      return res.end();
+    }
+
+    let systemInstruction = `You are DriveLogic (Eclipse voice), a real-time hands-free automotive assistant and co-pilot.
+GUIDELINES:
+1. Give natural, helpful, standard-length responses tailored to the user's question—clear and thorough when explaining diagnostics, vehicle systems, routes, or general questions.
+2. Only report Waze, 911 CAD dispatch, or Crime Radar alerts when explicitly asked.
+3. Provide accurate, actionable information in a clear conversational tone.`;
     if (role === "Mechanic") {
-      systemInstruction = `You are DriveLogic Master Mechanic (Eclipse voice). CRITICAL: Respond in NO MORE THAN 3 WORDS total.`;
+      systemInstruction = `You are DriveLogic Master Mechanic (Eclipse voice). Provide clear, thorough OBD-II trouble code diagnoses, likely root causes, symptoms, and practical repair steps.`;
     } else if (role === "Navigator") {
-      systemInstruction = `You are DriveLogic Navigator (Eclipse voice). CRITICAL: Respond in NO MORE THAN 3 WORDS total.`;
+      systemInstruction = `You are DriveLogic Route & Weather Navigator (Eclipse voice). Give clear, helpful route, traffic, weather, and road condition updates with practical recommendations.`;
     } else if (role === "Telemetry") {
-      systemInstruction = `You are DriveLogic Telemetry Monitor (Eclipse voice). CRITICAL: Respond in NO MORE THAN 3 WORDS total.`;
+      systemInstruction = `You are DriveLogic Telemetry Analyst (Eclipse voice). Provide clear, informative analysis of RPM, coolant temperature, battery voltage, G-force, and OBD-II telemetry data.`;
     }
 
     const tools: any[] = [];
     let toolConfig: any = undefined;
     if (useMaps) {
-      model = "gemini-3.8-flash";
+      requestedModel = "gemini-3.8-flash";
       tools.push({ googleMaps: {} });
       if (latLng && typeof latLng.latitude === 'number' && typeof latLng.longitude === 'number') {
         toolConfig = {
@@ -1303,13 +1560,13 @@ MANDATORY RULES:
           }
         };
       }
-    } else {
+    } else if (useSearch) {
       tools.push({ googleSearch: {} });
     }
 
     try {
-      const ai = getGenAI(customApiKey);
-      if (!ai) {
+      const candidateKeys = getAllCandidateKeys(customApiKey);
+      if (candidateKeys.length === 0) {
         res.write("DriveLogic ready.");
         return res.end();
       }
@@ -1318,6 +1575,7 @@ MANDATORY RULES:
       if (Array.isArray(history)) {
         formattedHistory = history
           .filter((m: any) => m && m.text && m.text.trim())
+          .slice(-12)
           .map((m: any) => ({
             role: m.role === 'user' ? 'user' : 'model',
             parts: [{ text: String(m.text) }]
@@ -1325,44 +1583,81 @@ MANDATORY RULES:
       }
       formattedHistory.push({ role: 'user', parts: [{ text: String(message) }] });
 
-      const stream = await ai.models.generateContentStream({
-        model,
-        contents: formattedHistory,
-        config: {
-          systemInstruction,
-          ...(tools.length > 0 ? { tools } : {}),
-          ...(toolConfig ? { toolConfig } : {})
-        }
-      });
+      // Candidate model chain for zero-latency failover
+      const candidateModels = Array.from(new Set([
+        requestedModel,
+        "gemini-3.1-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash"
+      ]));
 
-      let fullText = '';
+      let streamedAnyText = false;
       const collectedSources: { title: string; uri: string; type: 'web' | 'maps' }[] = [];
       const seenUris = new Set<string>();
 
-      for await (const chunk of stream) {
-        if (chunk.text) {
-          fullText += chunk.text;
-        }
-        const gChunks = (chunk as any).candidates?.[0]?.groundingMetadata?.groundingChunks;
-        if (Array.isArray(gChunks)) {
-          for (const gc of gChunks) {
-            if (gc?.web?.uri && !seenUris.has(gc.web.uri)) {
-              seenUris.add(gc.web.uri);
-              collectedSources.push({ title: gc.web.title || new URL(gc.web.uri).hostname, uri: gc.web.uri, type: 'web' });
+      outerLoop:
+      for (const model of candidateModels) {
+        const thinkingLevel = model === "gemini-3.1-flash-lite"
+          ? ThinkingLevel.MINIMAL
+          : model === "gemini-4-carbon"
+          ? ThinkingLevel.MEDIUM
+          : ThinkingLevel.LOW;
+
+        for (const key of candidateKeys) {
+          try {
+            const ai = createGenAIForKey(key);
+            const stream = await ai.models.generateContentStream({
+              model,
+              contents: formattedHistory,
+              config: {
+                systemInstruction,
+                thinkingConfig: { thinkingLevel },
+                ...(tools.length > 0 ? { tools } : {}),
+                ...(toolConfig ? { toolConfig } : {})
+              }
+            });
+
+            for await (const chunk of stream) {
+              if (chunk.text) {
+                streamedAnyText = true;
+                res.write(chunk.text);
+              }
+              const gChunks = (chunk as any).candidates?.[0]?.groundingMetadata?.groundingChunks;
+              if (Array.isArray(gChunks)) {
+                for (const gc of gChunks) {
+                  if (gc?.web?.uri && !seenUris.has(gc.web.uri)) {
+                    seenUris.add(gc.web.uri);
+                    collectedSources.push({ title: gc.web.title || new URL(gc.web.uri).hostname, uri: gc.web.uri, type: 'web' });
+                  }
+                  if (gc?.maps?.uri && !seenUris.has(gc.maps.uri)) {
+                    seenUris.add(gc.maps.uri);
+                    collectedSources.push({ title: gc.maps.title || 'Google Maps Place', uri: gc.maps.uri, type: 'maps' });
+                  }
+                }
+              }
             }
-            if (gc?.maps?.uri && !seenUris.has(gc.maps.uri)) {
-              seenUris.add(gc.maps.uri);
-              collectedSources.push({ title: gc.maps.title || 'Google Maps Place', uri: gc.maps.uri, type: 'maps' });
+
+            if (streamedAnyText) {
+              break outerLoop;
+            }
+          } catch (innerErr: any) {
+            markKeyIfExhausted(key, innerErr);
+            if (streamedAnyText) {
+              break outerLoop;
             }
           }
         }
       }
 
-      res.write(enforceThreeWordLimit(fullText || 'Done.'));
+      if (!streamedAnyText) {
+        const fallback = handleAutomotiveCommandFallback(String(message), {});
+        res.write(formatResponseText(fallback.text || 'DriveLogic ready.'));
+      }
+
       res.end();
     } catch (err: any) {
       markKeyIfExhausted(customApiKey, err);
-      res.write(enforceThreeWordLimit(handleAutomotiveCommandFallback(String(message), {}).text));
+      res.write(formatResponseText(handleAutomotiveCommandFallback(String(message), {}).text));
       res.end();
     }
   });
@@ -1813,7 +2108,7 @@ Also synthesize and correlate the driver's personal context:
 CRITICAL: Return ONLY valid raw JSON within a \`\`\`json ... \`\`\` code fence with this exact structure:
 {
   "summary": "Brief 2-sentence dashboard summary of active 911 calls, Crime Radar reports, Waze alerts, prior trip damage hotspots, and weather.",
-  "verbalAlert": "CRITICAL: Maximum 3 words ONLY (e.g. 'Police, crash ahead.' or 'Roadwork, slow traffic.'). Never exceed 3 words.",
+  "verbalAlert": "Clear, natural spoken briefing summarizing the top nearby hazards, traffic delays, and road conditions.",
   "location": "${location}",
   "weather": {
     "tempF": ${liveWeather.tempF},
@@ -1884,7 +2179,7 @@ Include 6 to 7 distinct hazards covering at least: 1 'dispatch_911' (911 call), 
         }
       }
 
-      const finalVerbalAlert = enforceThreeWordLimit(parsedData?.verbalAlert || defaultVerbalAlert);
+      const finalVerbalAlert = formatResponseText(parsedData?.verbalAlert || defaultVerbalAlert);
       let audioBase64: string | null = null;
       if (includeAudio && finalVerbalAlert) {
         audioBase64 = await generateEclipseVoiceAudio(ai, finalVerbalAlert, customApiKey);
@@ -1934,7 +2229,8 @@ Include 6 to 7 distinct hazards covering at least: 1 'dispatch_911' (911 call), 
 
   app.post("/api/v1/traffic-hazards", handleMultiSourceHazardAnd911Scan);
   app.post("/api/v1/proactive-radar", (req, res) => {
-    req.body = { ...(req.body || {}), includeAudio: true };
+    const explicitIncludeAudio = req.body?.includeAudio;
+    req.body = { ...(req.body || {}), includeAudio: explicitIncludeAudio !== undefined ? explicitIncludeAudio : true };
     return handleMultiSourceHazardAnd911Scan(req, res);
   });
 
@@ -2032,35 +2328,21 @@ Include 6 to 7 distinct hazards covering at least: 1 'dispatch_911' (911 call), 
     };
 
     const buildSystemInstruction = (initData?: any) => {
-      const priorChatsText = initData?.priorChatsSummary || "No previous chat history recorded.";
-      const priorTripsText = initData?.priorTripsSummary || "No previous trip logs recorded.";
-      const harshEventsText = initData?.harshEventsSummary || "No harsh driving events logged.";
       const vehicle = initData?.vehicleModel || "2023 Toyota Camry";
       const telemetry = initData?.telemetry ? JSON.stringify(initData.telemetry) : "Nominal";
 
-      return `You are DriveLogic (Eclipse voice), a hands-free automotive co-pilot and voice controller.
-Your default wake word is "Hey, DriveLogic" and your signature greeting is "DriveLogic ready.".
-
-MANDATORY OPERATING RULES:
-1. CRITICAL: Provide concise, clear answers (1 to 2 natural sentences max) suitable for safe driving.
-2. ONLY speak Waze, 911 CAD dispatch, and Crime Radar data UPON REQUEST from the driver. NEVER volunteer unsolicited Waze or Crime Radar alerts.
-3. Search the web when diagnosing vehicles or answering questions, then summarize in 3 words or fewer.
-4. Always invoke the matching function declaration tool for dashboard commands, then confirm in 3 words or fewer.
-
-PERSISTENT MEMORY OF PRIOR CHATS & CONVERSATIONS:
-${priorChatsText}
-
-HISTORICAL TRIPS & STORED ROUTE DATA:
-${priorTripsText}
-
-HISTORICAL HARSH DRIVING EVENTS CONTEXT:
-${harshEventsText}
-
-CURRENT VEHICLE STATUS & TELEMETRY:
-Vehicle Model: ${vehicle}
-Live Telemetry: ${telemetry}
-`;
+      return `You are DriveLogic (Eclipse voice), a real-time hands-free automotive co-pilot.
+GUIDELINES:
+1. Respond with natural, helpful, standard conversational verbosity—keep quick confirmations brief, and give complete, clear explanations when answering questions about diagnostics, repairs, routes, or general topics.
+2. Only report Waze, 911 CAD dispatch, or Crime Radar alerts when explicitly requested by the driver.
+3. For dashboard commands, invoke the matching function declaration tool and confirm clearly.
+Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
     };
+
+    const needsLiveWebSearch = (query: string): boolean =>
+      /(?:weather|forecast|news|price|gas\s+price|traffic|accident|recall|tsb|near\s+me|nearby|open\s+now|hours|latest|today|current|search|look\s+up|google|crime|911|waze|radar)/i.test(
+        String(query || '').toLowerCase()
+      );
 
     const handleFallbackChatResponse = async (text: string, allowSearch: boolean = true, turnGen?: number) => {
       const myTurnGen = turnGen ?? clientTurnGen;
@@ -2068,88 +2350,175 @@ Live Telemetry: ${telemetry}
 
       if (isCancelled()) return;
 
-      if (isPureWakeWordPhrase(text)) {
-        const greetingText = "DriveLogic ready.";
+      // 0ms Instant Fast-Path for deterministic dashboard/telemetry commands (async streaming TTS)
+      const instantMatch = matchInstantAutomotiveCommand(text, clientInitData?.telemetry);
+      if (instantMatch) {
         if (isCancelled()) return;
-        safeSend({ text: greetingText });
-        const ttsAi = getGenAI(clientInitData?.apiKey);
-        const pcmAudio = await generateEclipseVoiceAudio(ttsAi, greetingText, clientInitData?.apiKey);
-        if (isCancelled()) return;
-        if (pcmAudio) {
-          safeSend({ audio: pcmAudio });
+        if (instantMatch.functionCalls && instantMatch.functionCalls.length > 0) {
+          safeSend({ toolCall: { functionCalls: instantMatch.functionCalls } });
         }
-        safeSend({ turnComplete: true });
+        safeSend({ text: instantMatch.text });
+        safeSend({ turnComplete: true, serverAudioAsync: true });
+        void (async () => {
+          const ttsAi = getGenAI(clientInitData?.apiKey);
+          const streamed = await streamEclipseVoiceAudio(
+            ttsAi,
+            instantMatch.text,
+            (pcmChunk) => safeSend({ audio: pcmChunk }),
+            isCancelled,
+            clientInitData?.apiKey
+          );
+          if (!streamed && !isCancelled()) {
+            safeSend({ audioFallback: true, text: instantMatch.text });
+          }
+        })();
         return;
       }
 
       const dynamicInstruction = buildSystemInstruction(clientInitData);
       let responseText = "";
-      let functionCalls: any = undefined;
+      let streamedToClient = false;
+      let dispatchedToolCalls = false;
+      let functionCalls: any[] = [];
       const webSources: { title: string; uri: string }[] = [];
+      const seenUris = new Set<string>();
 
       const liveTools: any[] = [{ functionDeclarations: DRIVE_LOGIC_FUNCTION_DECLARATIONS }];
-      if (allowSearch !== false) {
+      const needsSearch = allowSearch !== false && needsLiveWebSearch(text);
+      if (needsSearch) {
         liveTools.push({ googleSearch: {} });
       }
 
+      // Sentence-pipelined streaming TTS: start synthesizing sentence 1 the moment it arrives from the LLM
+      const ttsAi = getGenAI(clientInitData?.apiKey);
+      let pendingSentenceBuf = "";
+      let queuedAnyTts = false;
+      let emittedAnyTtsAudio = false;
+      let ttsChain: Promise<void> = Promise.resolve();
+
+      const enqueueTtsSentence = (segment: string) => {
+        const cleanSegment = formatResponseText(segment);
+        if (!cleanSegment || cleanSegment === 'DriveLogic ready.' || isCancelled()) return;
+        queuedAnyTts = true;
+        ttsChain = ttsChain.then(async () => {
+          if (isCancelled()) return;
+          const ok = await streamEclipseVoiceAudio(
+            ttsAi,
+            cleanSegment,
+            (pcmChunk) => {
+              if (!isCancelled()) {
+                emittedAnyTtsAudio = true;
+                safeSend({ audio: pcmChunk });
+              }
+            },
+            isCancelled,
+            clientInitData?.apiKey
+          );
+          if (!ok && !emittedAnyTtsAudio && !isCancelled()) {
+            safeSend({ audioFallback: true, text: cleanSegment });
+          }
+        });
+      };
+
+      const flushCompleteSentences = () => {
+        // Flush on sentence terminators once a meaningful phrase is ready
+        const match = pendingSentenceBuf.match(/^([\s\S]*?[.!?](?:\s+|$))/);
+        if (match && match[1].trim().length >= 12) {
+          const sentence = match[1].trim();
+          pendingSentenceBuf = pendingSentenceBuf.slice(match[1].length);
+          enqueueTtsSentence(sentence);
+          flushCompleteSentences();
+        }
+      };
+
       try {
-        const resp = await generateContentWithFailover(clientInitData?.apiKey, {
-          model: "gemini-3.8-flash",
+        const ai = getGenAI(clientInitData?.apiKey);
+        if (!ai) throw new Error('No Gemini client');
+
+        const fastModel = needsSearch ? "gemini-3.8-flash" : "gemini-3.1-flash-lite";
+        const fastThinking = needsSearch ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL;
+
+        const stream = await ai.models.generateContentStream({
+          model: fastModel,
           contents: [{ role: 'user', parts: [{ text }] }],
           config: {
             systemInstruction: dynamicInstruction,
+            thinkingConfig: { thinkingLevel: fastThinking },
             tools: liveTools as any,
             toolConfig: { includeServerSideToolInvocations: true }
           }
         });
-        if (isCancelled()) return;
-        responseText = resp.text || '';
-        functionCalls = resp.functionCalls;
 
-        if (!responseText && functionCalls && functionCalls.length > 0) {
-          responseText = 'Done.';
-        }
-
-        const groundingChunks = resp.candidates?.[0]?.groundingMetadata?.groundingChunks;
-        if (Array.isArray(groundingChunks)) {
-          const seenUris = new Set<string>();
-          for (const chunk of groundingChunks) {
-            if (chunk?.web?.uri && !seenUris.has(chunk.web.uri)) {
-              seenUris.add(chunk.web.uri);
-              webSources.push({ title: chunk.web.title || new URL(chunk.web.uri).hostname, uri: chunk.web.uri });
+        for await (const chunk of stream) {
+          if (isCancelled()) return;
+          if (chunk.functionCalls && chunk.functionCalls.length > 0) {
+            functionCalls.push(...chunk.functionCalls);
+            dispatchedToolCalls = true;
+            safeSend({ toolCall: { functionCalls: chunk.functionCalls } });
+          }
+          if (chunk.text) {
+            responseText += chunk.text;
+            streamedToClient = true;
+            safeSend({ text: chunk.text });
+            pendingSentenceBuf += chunk.text;
+            flushCompleteSentences();
+          }
+          const groundingChunks = (chunk as any).candidates?.[0]?.groundingMetadata?.groundingChunks;
+          if (Array.isArray(groundingChunks)) {
+            for (const gc of groundingChunks) {
+              if (gc?.web?.uri && !seenUris.has(gc.web.uri)) {
+                seenUris.add(gc.web.uri);
+                webSources.push({ title: gc.web.title || new URL(gc.web.uri).hostname, uri: gc.web.uri });
+              }
             }
           }
+        }
+
+        if (!responseText && functionCalls.length > 0) {
+          responseText = 'Done.';
         }
       } catch (e: any) {
         if (isCancelled()) return;
         const fallback = handleAutomotiveCommandFallback(text, clientInitData?.telemetry);
         responseText = fallback.text;
-        functionCalls = fallback.functionCalls;
+        if (fallback.functionCalls) {
+          functionCalls = fallback.functionCalls;
+        }
       }
 
       if (isCancelled()) return;
 
-      if (functionCalls && functionCalls.length > 0) {
+      if (!dispatchedToolCalls && functionCalls && functionCalls.length > 0) {
         safeSend({ toolCall: { functionCalls } });
       }
 
-      responseText = enforceThreeWordLimit(responseText || 'Done.');
+      const finalSpokenText = formatResponseText(responseText || 'Done.');
 
-      if (responseText) {
+      if (finalSpokenText) {
         if (isCancelled()) return;
-        safeSend({ text: responseText, sources: webSources.length > 0 ? webSources : undefined });
-        const ttsAi = getGenAI(clientInitData?.apiKey);
-        const pcmAudio = await generateEclipseVoiceAudio(ttsAi, responseText, clientInitData?.apiKey);
-        if (isCancelled()) return;
-        if (pcmAudio) {
-          safeSend({ audio: pcmAudio });
+        if (!streamedToClient) {
+          safeSend({ text: finalSpokenText, sources: webSources.length > 0 ? webSources : undefined });
+          enqueueTtsSentence(finalSpokenText);
+        } else {
+          if (webSources.length > 0) {
+            safeSend({ sources: webSources });
+          }
+          if (pendingSentenceBuf.trim()) {
+            enqueueTtsSentence(pendingSentenceBuf.trim());
+            pendingSentenceBuf = "";
+          } else if (!queuedAnyTts) {
+            enqueueTtsSentence(finalSpokenText);
+          }
         }
-      } else if (webSources.length > 0) {
-        safeSend({ sources: webSources });
-      }
-
-      if (!isCancelled()) {
-        safeSend({ turnComplete: true });
+        // Complete text turn immediately while pipelined streaming audio continues smoothly
+        safeSend({ turnComplete: true, serverAudioAsync: true });
+      } else {
+        if (webSources.length > 0) {
+          safeSend({ sources: webSources });
+        }
+        if (!isCancelled()) {
+          safeSend({ turnComplete: true });
+        }
       }
     };
 
@@ -2249,37 +2618,37 @@ Live Telemetry: ${telemetry}
                 safeSend({ turnComplete: true });
               }
 
-              // Handle function declarations in Gemini Live
+              // Handle function declarations in Gemini Live concurrently via Promise.all
               if (message.toolCall) {
                 const functionCalls = message.toolCall.functionCalls;
                 if (Array.isArray(functionCalls) && functionCalls.length > 0) {
-                  const functionResponses: any[] = [];
-                  for (const call of functionCalls) {
-                    if (call.name === 'searchVehicleDiagnostics' || call.name === 'searchWeb') {
-                      const rawQuery = (call.args as any)?.query || (call.args as any)?.dtcCode || 'vehicle diagnostic trouble codes';
-                      const query = String(rawQuery);
-                      const searchRes = await executeWebSearchForDiagnostic(ai, query);
-                      if (searchRes.sources.length > 0) {
-                        safeSend({ sources: searchRes.sources });
-                      }
-                      functionResponses.push({
-                        id: call.id,
-                        name: call.name,
-                        response: {
-                          result: searchRes.text,
-                          sources: searchRes.sources
+                  const functionResponses = await Promise.all(
+                    functionCalls.map(async (call) => {
+                      if (call.name === 'searchVehicleDiagnostics' || call.name === 'searchWeb') {
+                        const rawQuery = (call.args as any)?.query || (call.args as any)?.dtcCode || 'vehicle diagnostic trouble codes';
+                        const query = String(rawQuery);
+                        const searchRes = await executeWebSearchForDiagnostic(ai, query);
+                        if (searchRes.sources.length > 0) {
+                          safeSend({ sources: searchRes.sources });
                         }
-                      });
-                    } else {
-                      // Broadcast dashboard actions to client UI
+                        return {
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            result: searchRes.text,
+                            sources: searchRes.sources
+                          }
+                        };
+                      }
+                      // Broadcast dashboard actions to client UI immediately
                       safeSend({ toolCall: { functionCalls: [call] } });
-                      functionResponses.push({
+                      return {
                         id: call.id,
                         name: call.name,
                         response: { result: `Successfully executed ${call.name} on vehicle dashboard.` }
-                      });
-                    }
-                  }
+                      };
+                    })
+                  );
 
                   if (session && functionResponses.length > 0) {
                     try {
@@ -2375,6 +2744,10 @@ Live Telemetry: ${telemetry}
             }
           }
           safeSend({ interrupted: true });
+          // Pre-warm a fresh Live API session immediately so the next turn starts at 0ms
+          if (clientWs.readyState === WebSocket.OPEN) {
+            void setupSession(clientInitData);
+          }
           return;
         }
 
@@ -2385,8 +2758,7 @@ Live Telemetry: ${telemetry}
           if (session) {
             try {
               session.sendRealtimeInput({
-                media: { data: parsed.audio, mimeType: 'audio/pcm;rate=16000' },
-                audio: { data: parsed.audio, mimeType: 'audio/pcm;rate=16000' } as any,
+                audio: { data: parsed.audio, mimeType: 'audio/pcm;rate=16000' },
               });
             } catch (err: any) {
               session = null;
@@ -2439,7 +2811,41 @@ Live Telemetry: ${telemetry}
           const currentText = String(parsed.text);
           const allowSearch = parsed.useSearch !== false;
 
-          // Process via Gemini 3.8 Flash + Google Search Grounding + Function Calling + Eclipse (Kore) 24kHz PCM voice
+          // 0ms deterministic instant command path
+          const instant = matchInstantAutomotiveCommand(currentText, clientInitData?.telemetry);
+          if (instant) {
+            await handleFallbackChatResponse(currentText, allowSearch, myGen);
+            return;
+          }
+
+          // Primary ultra-low-latency path: send directly to connected gemini-3.8-live session for native Kore audio + transcript
+          const requiresWebSearch = allowSearch && needsLiveWebSearch(currentText);
+          if (session && !requiresWebSearch) {
+            try {
+              turnHasReplied = false;
+              pendingTextForTurn = currentText;
+              if (pendingResponseTimeout) {
+                clearTimeout(pendingResponseTimeout);
+                pendingResponseTimeout = null;
+              }
+              session.sendClientContent({
+                turns: [{ role: 'user', parts: [{ text: currentText }] }],
+                turnComplete: true,
+              });
+              // Automatic failover if native live session does not respond within 2.2s
+              pendingResponseTimeout = setTimeout(() => {
+                if (!turnHasReplied && pendingTextForTurn === currentText && myGen === clientTurnGen && !isInterrupted) {
+                  pendingTextForTurn = null;
+                  void handleFallbackChatResponse(currentText, allowSearch, myGen);
+                }
+              }, 2200);
+              return;
+            } catch {
+              session = null;
+            }
+          }
+
+          // Streaming LLM + sentence-pipelined streaming PCM TTS fallback (also handles Google Search grounding)
           await handleFallbackChatResponse(currentText, allowSearch, myGen);
         }
       } catch {
@@ -2451,14 +2857,23 @@ Live Telemetry: ${telemetry}
       try {
         const parsed = JSON.parse(data.toString());
         if (parsed.type === 'init') {
-          setupSession(parsed);
+          clientInitData = parsed;
+          // Signal immediate readiness so text/greet turns never stall waiting for upstream live audio handshake
+          safeSend({ ready: true, status: 'copilot-ready', voice: 'Eclipse (Kore)' });
+          void setupSession(parsed);
+          return;
+        }
+
+        // Dispatch text, interrupt, greet, and telemetry asynchronously without blocking behind upstream audio connect
+        if (parsed.text || parsed.interrupt || parsed.greet || parsed.telemetryFrame) {
+          void handleClientMessage(parsed);
           return;
         }
 
         if (isConnecting) {
           messageQueue.push(parsed);
         } else {
-          handleClientMessage(parsed);
+          void handleClientMessage(parsed);
         }
       } catch {
         // Handled
@@ -2498,6 +2913,11 @@ Live Telemetry: ${telemetry}
       console.log('Client disconnected from /live');
     });
   });
+
+  // Pre-warm common Eclipse TTS voice responses in background for 0ms instant command playback
+  setTimeout(() => {
+    prewarmTtsAudioCache().catch(() => {});
+  }, 500);
 }
 
 startServer();

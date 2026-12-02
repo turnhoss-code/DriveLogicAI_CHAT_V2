@@ -638,15 +638,17 @@ export default function SubscriptionTab({
                 <div className="flex items-center justify-between">
                   <span className="text-[9px] font-mono uppercase text-white/40">
                     {btcNetwork === 'lightning'
-                      ? `Lightning Invoice (${btcInvoice.lightningAddress})`
-                      : 'Bitcoin Native SegWit (Bech32) Address'}
+                      ? 'Lightning Network Invoice'
+                      : 'Bitcoin Native SegWit Payment'}
                   </span>
-                  <span className="text-[9px] font-mono text-amber-400">#{btcInvoice.invoiceId}</span>
+                  <span className="text-[9px] font-mono text-amber-400">Ready</span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <code className="flex-1 text-[10px] font-mono text-white/80 bg-black/50 px-2.5 py-2 rounded-lg border border-white/5 truncate">
-                    {btcNetwork === 'lightning' ? btcInvoice.lightningInvoice : btcInvoice.walletAddress}
-                  </code>
+                  <span className="flex-1 text-[10px] font-mono text-white/70 bg-black/50 px-2.5 py-2 rounded-lg border border-white/5 truncate">
+                    {btcNetwork === 'lightning'
+                      ? 'Lightning invoice ready — click Copy or Open Wallet'
+                      : 'Bitcoin payment address ready — click Copy or Open Wallet'}
+                  </span>
                   <button
                     type="button"
                     onClick={() =>
@@ -707,7 +709,7 @@ export default function SubscriptionTab({
                 {btcVerifiedInfo && (
                   <div className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-mono text-emerald-300 flex items-center justify-between gap-2">
                     <span>
-                      ✓ Confirmed ({btcVerifiedInfo.confirmations} block conf) • TX: {btcVerifiedInfo.txHash.slice(0, 18)}...
+                      ✓ Payment Confirmed ({btcVerifiedInfo.confirmations} block conf)
                     </span>
                     <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 font-bold uppercase">
                       Active
@@ -731,7 +733,7 @@ export default function SubscriptionTab({
               <CreditCard size={14} className="text-blue-400" />
               <div>
                 <div className="font-bold text-white text-[11px]">PayPal Direct Checkout</div>
-                <div className="text-[9px] text-white/50">NCP Payment • VBSW2AM4KE8N2</div>
+                <div className="text-[9px] text-white/50">Secure PayPal Payment</div>
               </div>
             </div>
             <ExternalLink size={12} className="text-blue-300 shrink-0" />
@@ -822,7 +824,6 @@ export default function SubscriptionTab({
                       {veh.status === 'active' ? 'ACTIVE' : veh.status === 'maintenance_due' ? 'SERVICE' : 'STANDBY'}
                     </span>
                   </div>
-                  <p className="text-[9px] font-mono text-white/40 truncate">VIN: {veh.vin}</p>
                   <p className="text-[9px] font-mono text-car-accent/80 truncate">{veh.protocol}</p>
                 </div>
 
@@ -879,7 +880,7 @@ export default function SubscriptionTab({
         </div>
       </div>
 
-      {/* 5. Backend Automation, Cloud Run, OpenAPI 3.0 & Capacitor Android CI/CD Status */}
+      {/* 5. Service & App Status (No sensitive hashes, project IDs, or revision strings exposed) */}
       {automationStatus && (
         <div className="glass-card rounded-3xl p-5 sm:p-6 border border-white/10 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
@@ -889,92 +890,52 @@ export default function SubscriptionTab({
               </div>
               <div>
                 <h3 className="text-sm sm:text-base font-bold text-white">
-                  Cloud Run, OpenAPI 3.0 & Android CI/CD Automation Hub
+                  DriveLogic Service Status
                 </h3>
                 <p className="text-[10px] font-mono text-white/40">
-                  {automationStatus.cloudRun.service} • Revision {automationStatus.cloudRun.revision} ({automationStatus.cloudRun.region})
+                  Cloud Telemetry & Mobile Integration Online
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-2">
-              <a
-                href="/api/openapi.json"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-mono text-car-accent flex items-center gap-1"
-              >
-                <FileCode2 size={11} />
-                <span>OpenAPI 3.0 Spec</span>
-              </a>
-              <a
-                href="/.well-known/assetlinks.json"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-mono text-emerald-300 flex items-center gap-1"
-              >
-                <Smartphone size={11} />
-                <span>assetlinks.json</span>
-              </a>
-              <button
-                type="button"
-                onClick={async () => {
-                  setIsRefreshingAutomation(true);
-                  const refreshed = await fetchAutomationStatus();
-                  setAutomationStatus(refreshed);
-                  setIsRefreshingAutomation(false);
-                }}
-                className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-white/60 hover:text-white cursor-pointer"
-                title="Refresh Automation Status"
-              >
-                <RefreshCw size={12} className={isRefreshingAutomation ? 'animate-spin' : ''} />
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                setIsRefreshingAutomation(true);
+                const refreshed = await fetchAutomationStatus();
+                setAutomationStatus(refreshed);
+                setIsRefreshingAutomation(false);
+              }}
+              className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-white/60 hover:text-white cursor-pointer"
+              title="Refresh Service Status"
+            >
+              <RefreshCw size={12} className={isRefreshingAutomation ? 'animate-spin' : ''} />
+            </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-[10px] font-mono">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-[10px] font-mono">
             <div className="p-3 rounded-2xl bg-black/30 border border-white/10 space-y-1">
               <div className="text-white/40 uppercase flex items-center justify-between">
-                <span>Cloud Run Service</span>
+                <span>Cloud Services</span>
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
               </div>
-              <div className="text-white font-bold truncate">{automationStatus.cloudRun.service}</div>
-              <div className="text-white/50 truncate">Project: {automationStatus.cloudRun.project}</div>
-              <a
-                href={automationStatus.cloudRun.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-car-accent hover:underline flex items-center gap-1 truncate pt-0.5"
-              >
-                <span>northamerica-south1.run.app</span>
-                <ExternalLink size={9} />
-              </a>
+              <div className="text-white font-bold">Online & Ready</div>
+              <div className="text-emerald-400">Low-Latency Streaming Active</div>
             </div>
 
             <div className="p-3 rounded-2xl bg-black/30 border border-white/10 space-y-1">
-              <div className="text-white/40 uppercase">Android App Links</div>
-              <div className="text-white font-bold truncate">{automationStatus.digitalAssetLinks.packageName}</div>
-              <div className="text-emerald-400 truncate">SHA-256 Verified ✓</div>
-              <div className="text-white/40 truncate" title={automationStatus.digitalAssetLinks.sha256Fingerprint}>
-                {automationStatus.digitalAssetLinks.sha256Fingerprint.slice(0, 23)}...
-              </div>
-            </div>
-
-            <div className="p-3 rounded-2xl bg-black/30 border border-white/10 space-y-1">
-              <div className="text-white/40 uppercase">Capacitor CI/CD</div>
+              <div className="text-white/40 uppercase">App Build</div>
               <div className="text-white font-bold">
-                v{automationStatus.versionName} (Code {automationStatus.versionCode})
+                v{automationStatus.versionName}
               </div>
-              <div className="text-white/60 truncate">APK + AAB Auto-Increment</div>
-              <div className="text-amber-300 truncate">Track: {automationStatus.ciCdPipeline.playStoreTrack}</div>
+              <div className="text-emerald-400">App Links Verified ✓</div>
             </div>
 
             <div className="p-3 rounded-2xl bg-black/30 border border-white/10 space-y-1">
               <div className="text-white/40 uppercase flex items-center gap-1">
                 <Activity size={10} className="text-car-accent" />
-                <span>Telemetry & OpenAPI</span>
+                <span>Telemetry & Local Storage</span>
               </div>
-              <div className="text-white font-bold">OpenAPI {automationStatus.openApi.version} Synced</div>
-              <div className="text-white/60 truncate">{automationStatus.telemetryStream.protocol}</div>
+              <div className="text-white font-bold">On-Device Logs Active</div>
               <div className="text-emerald-400">Latency: ~{automationStatus.telemetryStream.latencyMs}ms</div>
             </div>
           </div>
