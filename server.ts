@@ -1830,8 +1830,22 @@ Recommend the best route strategy and explain why briefly in under 150 words. Fo
     }
   });
 
-  // Live Weather + NWS Active Alerts + Public 911/Emergency Open-Data Scraper Helper
+  // High-performance Stale-While-Revalidate (SWR) in-memory caches
+  const WEATHER_CACHE_TTL_MS = 120_000; // 2 minutes TTL
+  const weatherCache = new Map<string, { data: { liveWeather: any; nwsAlerts: string[] }; timestamp: number }>();
+
+  const RADAR_CACHE_STALE_MS = 60_000; // 60s fresh
+  const RADAR_CACHE_TTL_MS = 120_000; // 120s SWR window
+  const radarPayloadCache = new Map<string, { payload: any; timestamp: number }>();
+
+  // Live Weather + NWS Active Alerts: Concurrently fetched via Promise.allSettled + SWR in-memory caching
   async function scrapeLiveWeatherAndEmergencyFeeds(baseLat: number, baseLng: number) {
+    const cacheKey = `${baseLat.toFixed(2)},${baseLng.toFixed(2)}`;
+    const cached = weatherCache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < WEATHER_CACHE_TTL_MS) {
+      return cached.data;
+    }
+
     let liveWeather = {
       tempF: 48,
       condition: "Overcast / Damp Mist",
@@ -1842,14 +1856,21 @@ Recommend the best route strategy and explain why briefly in under 150 words. Fo
     };
     const nwsAlerts: string[] = [];
 
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 3200);
-      const meteoUrl = `https://api.open-meteo.com/v1/forecast?latitude=${baseLat.toFixed(4)}&longitude=${baseLng.toFixed(4)}&current=temperature_2m,precipitation,rain,showers,snowfall,weather_code,wind_speed_10m&temperature_unit=fahrenheit&wind_speed_unit=mph`;
-      const meteoRes = await fetch(meteoUrl, { signal: controller.signal });
-      clearTimeout(timeout);
-      if (meteoRes.ok) {
-        const meteoJson: any = await meteoRes.json();
+    const meteoUrl = `https://api.open-meteo.com/v1/forecast?latitude=${baseLat.toFixed(4)}&longitude=${baseLng.toFixed(4)}&current=temperature_2m,precipitation,rain,showers,snowfall,weather_code,wind_speed_10m&temperature_unit=fahrenheit&wind_speed_unit=mph`;
+    const nwsUrl = `https://api.weather.gov/alerts/active?point=${baseLat.toFixed(4)},${baseLng.toFixed(4)}`;
+
+    // Fire both external queries concurrently with aggressive 2000ms timeout
+    const [meteoRes, nwsRes] = await Promise.allSettled([
+      fetch(meteoUrl, { signal: AbortSignal.timeout(2000) }),
+      fetch(nwsUrl, {
+        headers: { 'User-Agent': 'DriveLogicCoPilot/2.5 (HandsFreeSafety)' },
+        signal: AbortSignal.timeout(2000)
+      })
+    ]);
+
+    if (meteoRes.status === 'fulfilled' && meteoRes.value.ok) {
+      try {
+        const meteoJson: any = await meteoRes.value.json();
         const cur = meteoJson?.current;
         if (cur) {
           const tempF = Math.round(Number(cur.temperature_2m ?? 48));
@@ -1893,22 +1914,14 @@ Recommend the best route strategy and explain why briefly in under 150 words. Fo
             hazards: wxHazards
           };
         }
+      } catch {
+        // Keep fallback weather if parsing fails
       }
-    } catch {
-      // Keep default weather if Open-Meteo times out
     }
 
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 2800);
-      const nwsUrl = `https://api.weather.gov/alerts/active?point=${baseLat.toFixed(4)},${baseLng.toFixed(4)}`;
-      const nwsRes = await fetch(nwsUrl, {
-        headers: { 'User-Agent': 'DriveLogicCoPilot/2.5 (HandsFreeSafety)' },
-        signal: controller.signal
-      });
-      clearTimeout(timeout);
-      if (nwsRes.ok) {
-        const nwsJson: any = await nwsRes.json();
+    if (nwsRes.status === 'fulfilled' && nwsRes.value.ok) {
+      try {
+        const nwsJson: any = await nwsRes.value.json();
         const features = nwsJson?.features;
         if (Array.isArray(features)) {
           for (const f of features.slice(0, 2)) {
@@ -1916,34 +1929,30 @@ Recommend the best route strategy and explain why briefly in under 150 words. Fo
             if (headline) nwsAlerts.push(String(headline));
           }
         }
+      } catch {
+        // Ignore NWS parse error
       }
-    } catch {
-      // Ignore NWS timeout
     }
 
     if (nwsAlerts.length > 0) {
       liveWeather.hazards = [...nwsAlerts, ...(liveWeather.hazards || [])];
     }
 
-    return { liveWeather, nwsAlerts };
+    const result = { liveWeather, nwsAlerts };
+    weatherCache.set(cacheKey, { data: result, timestamp: Date.now() });
+    return result;
   }
 
-  const handleMultiSourceHazardAnd911Scan = async (req: express.Request, res: express.Response) => {
-    const customApiKey = (req.headers['x-gemini-api-key'] as string) || req.body?.apiKey;
+  async function computeAndCacheRadarPayload(body: any, customApiKey: string | undefined, cacheKey: string, baseLat: number, baseLng: number) {
     const {
       location = "Binghamton, NY",
       corridor,
-      lat,
-      lng,
       priorTripsSummary = "",
       harshEventsSummary = "",
       priorChatsSummary = "",
       telemetry = {},
       includeAudio = false
-    } = req.body || {};
-
-    const baseLat = typeof lat === 'number' && !isNaN(lat) ? lat : 42.0987;
-    const baseLng = typeof lng === 'number' && !isNaN(lng) ? lng : -75.9180;
+    } = body || {};
 
     const { liveWeather, nwsAlerts } = await scrapeLiveWeatherAndEmergencyFeeds(baseLat, baseLng);
 
@@ -2069,9 +2078,6 @@ Recommend the best route strategy and explain why briefly in under 150 words. Fo
       { source: "NWS & Open-Meteo Weather", category: "weather", status: "live", incidentsCount: 1, lastScraped: "Just now" }
     ];
 
-    const hasPriorTripNotes = Boolean(priorTripsSummary && !priorTripsSummary.includes('No prior recorded trips'));
-    const hasPriorChatNotes = Boolean(priorChatsSummary && !priorChatsSummary.includes('No prior chat history'));
-
     const defaultVerbalAlert = "Hazards ahead nearby.";
 
     const fallbackResponse: any = {
@@ -2090,13 +2096,12 @@ Recommend the best route strategy and explain why briefly in under 150 words. Fo
       lastUpdated: Date.now()
     };
 
+    let finalPayload = fallbackResponse;
+
     try {
       const ai = getGenAI(customApiKey);
-      if (!ai) {
-        return res.json(fallbackResponse);
-      }
-
-      const prompt = `You are DriveLogic (speaking with the warm, natural female voice "Eclipse"), an intelligent hands-free proactive hazard, 911 dispatch, and Crime Radar co-pilot with Google Search grounding.
+      if (ai) {
+        const prompt = `You are DriveLogic (speaking with the warm, natural female voice "Eclipse"), an intelligent hands-free proactive hazard, 911 dispatch, and Crime Radar co-pilot with Google Search grounding.
 Search the live web for real-time 911 calls, emergency CAD dispatches, "Crime Radar" app reports, Citizen app safety alerts, PulsePoint Fire/EMS dispatches, Waze speed traps, collisions, roadwork delays, and weather hazards in or near "${location}${corridor ? ` (${corridor})` : ''}" (Coordinates: ${baseLat.toFixed(4)}, ${baseLng.toFixed(4)}).
 
 Also synthesize and correlate the driver's personal context:
@@ -2121,98 +2126,99 @@ CRITICAL: Return ONLY valid raw JSON within a \`\`\`json ... \`\`\` code fence w
   "hazards": [
     {
       "id": "hazard-1",
-      "type": "dispatch_911", // MUST include a mix of: dispatch_911, crime_radar, prior_trip_damage, speed_trap, accident, roadwork, emergency_vehicle, weather_hazard
-      "title": "Short title (e.g. 911 CAD Dispatch: Multi-Unit Response / Crime Radar Alert: Police Perimeter / Prior Trip Pothole Cluster)",
-      "location": "Exact highway, exit, or cross-street near ${location}",
+      "type": "dispatch_911",
+      "title": "Short title",
+      "location": "Exact highway or cross-street near ${location}",
       "coordinates": { "lat": ${baseLat}, "lng": ${baseLng} },
-      "severity": "high", // low, moderate, high, or critical
-      "description": "Clear details including unit response, lane restrictions, or G-force impact history.",
-      "source": "911 CAD Dispatch / Crime Radar App / Waze Community / Prior Trip Accelerometer Log / 511NY",
-      "timestamp": "e.g. 2 min ago / Live / Prior Trip Log",
+      "severity": "high",
+      "description": "Clear details including unit response and lane restrictions.",
+      "source": "911 CAD Dispatch / Crime Radar App / Waze Community / 511NY",
+      "timestamp": "Live",
       "reportedDelayMinutes": 10,
       "direction": "NB",
       "verifiedCount": 12,
-      "callCode": "e.g. 911-CAD #4918 or CRIME-RADAR #CR-882 or TRIP-VIB-2.1G"
+      "callCode": "911-CAD #4918"
     }
   ]
 }
-Include 6 to 7 distinct hazards covering at least: 1 'dispatch_911' (911 call), 1 'crime_radar' (Crime Radar app alert), 1 'prior_trip_damage' (from prior trip vibration logs), 1 'speed_trap' (Waze), 1 'accident' or 'emergency_vehicle', 1 'roadwork', and 1 'weather_hazard'.`;
+Include 6 to 7 distinct hazards covering at least: 1 'dispatch_911', 1 'crime_radar', 1 'prior_trip_damage', 1 'speed_trap', 1 'accident', 1 'roadwork', and 1 'weather_hazard'.`;
 
-      const response = await generateContentWithFailover(customApiKey, {
-        model: "gemini-3.8-flash",
-        contents: prompt,
-        config: {
-          tools: [{ googleSearch: {} }]
-        }
-      });
+        const response = await generateContentWithFailover(customApiKey, {
+          model: "gemini-3.8-flash",
+          contents: prompt,
+          config: {
+            tools: [{ googleSearch: {} }]
+          }
+        });
 
-      const text = response.text || '';
-      let parsedData: any = null;
+        const text = response.text || '';
+        let parsedData: any = null;
 
-      const jsonMatch = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
-      if (jsonMatch && jsonMatch[1]) {
-        try {
-          parsedData = JSON.parse(jsonMatch[1]);
-        } catch {
-          // Handled
-        }
-      } else {
-        try {
-          parsedData = JSON.parse(text);
-        } catch {
-          // Handled
-        }
-      }
-
-      const webSources: { title: string; uri: string }[] = [];
-      const seenUris = new Set<string>();
-      const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks;
-      if (Array.isArray(groundingChunks)) {
-        for (const chunk of groundingChunks) {
-          if (chunk?.web?.uri && !seenUris.has(chunk.web.uri)) {
-            seenUris.add(chunk.web.uri);
-            webSources.push({
-              title: chunk.web.title || new URL(chunk.web.uri).hostname,
-              uri: chunk.web.uri
-            });
+        const jsonMatch = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+        if (jsonMatch && jsonMatch[1]) {
+          try {
+            parsedData = JSON.parse(jsonMatch[1]);
+          } catch {
+            // Handled
+          }
+        } else {
+          try {
+            parsedData = JSON.parse(text);
+          } catch {
+            // Handled
           }
         }
-      }
 
-      const finalVerbalAlert = formatResponseText(parsedData?.verbalAlert || defaultVerbalAlert);
-      let audioBase64: string | null = null;
-      if (includeAudio && finalVerbalAlert) {
-        audioBase64 = await generateEclipseVoiceAudio(ai, finalVerbalAlert, customApiKey);
-      }
-
-      if (parsedData && Array.isArray(parsedData.hazards) && parsedData.hazards.length > 0) {
-        parsedData.hazards = parsedData.hazards.map((h: any, idx: number) => ({
-          ...h,
-          id: h.id || `hazard-${idx}`,
-          coordinates: {
-            lat: typeof h.coordinates?.lat === 'number' && !isNaN(h.coordinates.lat) ? h.coordinates.lat : baseLat + (idx * 0.014 - 0.03),
-            lng: typeof h.coordinates?.lng === 'number' && !isNaN(h.coordinates.lng) ? h.coordinates.lng : baseLng + (idx * 0.016 - 0.025)
+        const webSources: { title: string; uri: string }[] = [];
+        const seenUris = new Set<string>();
+        const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks;
+        if (Array.isArray(groundingChunks)) {
+          for (const chunk of groundingChunks) {
+            if (chunk?.web?.uri && !seenUris.has(chunk.web.uri)) {
+              seenUris.add(chunk.web.uri);
+              webSources.push({
+                title: chunk.web.title || new URL(chunk.web.uri).hostname,
+                uri: chunk.web.uri
+              });
+            }
           }
-        }));
+        }
 
-        return res.json({
-          summary: parsedData.summary || fallbackResponse.summary,
-          verbalAlert: finalVerbalAlert,
-          audio: audioBase64,
-          location: parsedData.location || location,
-          hazards: parsedData.hazards,
-          weather: parsedData.weather || liveWeather,
-          scrapedFeeds,
-          sources: webSources.length > 0 ? [...webSources, ...fallbackResponse.sources.slice(0, 2)] : fallbackResponse.sources,
-          lastUpdated: Date.now()
-        });
-      } else {
-        return res.json({
-          ...fallbackResponse,
-          verbalAlert: finalVerbalAlert,
-          audio: audioBase64,
-          sources: webSources.length > 0 ? [...webSources, ...fallbackResponse.sources.slice(0, 2)] : fallbackResponse.sources
-        });
+        const finalVerbalAlert = formatResponseText(parsedData?.verbalAlert || defaultVerbalAlert);
+        let audioBase64: string | null = null;
+        if (includeAudio && finalVerbalAlert) {
+          audioBase64 = await generateEclipseVoiceAudio(ai, finalVerbalAlert, customApiKey);
+        }
+
+        if (parsedData && Array.isArray(parsedData.hazards) && parsedData.hazards.length > 0) {
+          parsedData.hazards = parsedData.hazards.map((h: any, idx: number) => ({
+            ...h,
+            id: h.id || `hazard-${idx}`,
+            coordinates: {
+              lat: typeof h.coordinates?.lat === 'number' && !isNaN(h.coordinates.lat) ? h.coordinates.lat : baseLat + (idx * 0.014 - 0.03),
+              lng: typeof h.coordinates?.lng === 'number' && !isNaN(h.coordinates.lng) ? h.coordinates.lng : baseLng + (idx * 0.016 - 0.025)
+            }
+          }));
+
+          finalPayload = {
+            summary: parsedData.summary || fallbackResponse.summary,
+            verbalAlert: finalVerbalAlert,
+            audio: audioBase64,
+            location: parsedData.location || location,
+            hazards: parsedData.hazards,
+            weather: parsedData.weather || liveWeather,
+            scrapedFeeds,
+            sources: webSources.length > 0 ? [...webSources, ...fallbackResponse.sources.slice(0, 2)] : fallbackResponse.sources,
+            lastUpdated: Date.now()
+          };
+        } else {
+          finalPayload = {
+            ...fallbackResponse,
+            verbalAlert: finalVerbalAlert,
+            audio: audioBase64,
+            sources: webSources.length > 0 ? [...webSources, ...fallbackResponse.sources.slice(0, 2)] : fallbackResponse.sources
+          };
+        }
       }
     } catch (e: any) {
       let audioBase64: string | null = null;
@@ -2220,11 +2226,49 @@ Include 6 to 7 distinct hazards covering at least: 1 'dispatch_911' (911 call), 
         const ai = getGenAI(customApiKey);
         audioBase64 = await generateEclipseVoiceAudio(ai, defaultVerbalAlert, customApiKey);
       }
-      res.json({
+      finalPayload = {
         ...fallbackResponse,
         audio: audioBase64
-      });
+      };
     }
+
+    radarPayloadCache.set(cacheKey, { payload: finalPayload, timestamp: Date.now() });
+    return finalPayload;
+  }
+
+  const handleMultiSourceHazardAnd911Scan = async (req: express.Request, res: express.Response) => {
+    const customApiKey = (req.headers['x-gemini-api-key'] as string) || req.body?.apiKey;
+    const {
+      location = "Binghamton, NY",
+      corridor,
+      lat,
+      lng,
+      includeAudio = false
+    } = req.body || {};
+
+    const baseLat = typeof lat === 'number' && !isNaN(lat) ? lat : 42.0987;
+    const baseLng = typeof lng === 'number' && !isNaN(lng) ? lng : -75.9180;
+
+    const cacheKey = `${String(location).toLowerCase().trim()}_${String(corridor || '').toLowerCase().trim()}_${baseLat.toFixed(2)},${baseLng.toFixed(2)}_${Boolean(includeAudio)}`;
+    const cachedEntry = radarPayloadCache.get(cacheKey);
+    const now = Date.now();
+
+    if (cachedEntry) {
+      const age = now - cachedEntry.timestamp;
+      if (age < RADAR_CACHE_STALE_MS) {
+        // Fresh cache hit: sub-15ms response
+        return res.json(cachedEntry.payload);
+      }
+      if (age < RADAR_CACHE_TTL_MS) {
+        // SWR: return stale payload in <15ms, then revalidate in background
+        res.json(cachedEntry.payload);
+        void computeAndCacheRadarPayload(req.body, customApiKey, cacheKey, baseLat, baseLng).catch(() => {});
+        return;
+      }
+    }
+
+    const payload = await computeAndCacheRadarPayload(req.body, customApiKey, cacheKey, baseLat, baseLng);
+    return res.json(payload);
   };
 
   app.post("/api/v1/traffic-hazards", handleMultiSourceHazardAnd911Scan);
@@ -2598,15 +2642,19 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
                 safeSend({ text: serverContent.outputTranscription.text });
               }
 
+              let sentUserTranscription = false;
               if (serverContent?.inputTranscription?.text) {
                 safeSend({ userText: serverContent.inputTranscription.text });
+                sentUserTranscription = true;
               }
 
               const userParts = serverContent?.userTurn?.parts;
-              if (userParts) {
+              if (userParts && !sentUserTranscription) {
                 for (const part of userParts) {
                   if (part.text) {
                     safeSend({ userText: part.text });
+                    sentUserTranscription = true;
+                    break;
                   }
                 }
               }
@@ -2618,43 +2666,37 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
                 safeSend({ turnComplete: true });
               }
 
-              // Handle function declarations in Gemini Live concurrently via Promise.all
+              // Handle function declarations in Gemini Live: acknowledge immediately so audio stream never stalls
               if (message.toolCall) {
                 const functionCalls = message.toolCall.functionCalls;
                 if (Array.isArray(functionCalls) && functionCalls.length > 0) {
-                  const functionResponses = await Promise.all(
-                    functionCalls.map(async (call) => {
-                      if (call.name === 'searchVehicleDiagnostics' || call.name === 'searchWeb') {
-                        const rawQuery = (call.args as any)?.query || (call.args as any)?.dtcCode || 'vehicle diagnostic trouble codes';
-                        const query = String(rawQuery);
-                        const searchRes = await executeWebSearchForDiagnostic(ai, query);
-                        if (searchRes.sources.length > 0) {
-                          safeSend({ sources: searchRes.sources });
-                        }
-                        return {
-                          id: call.id,
-                          name: call.name,
-                          response: {
-                            result: searchRes.text,
-                            sources: searchRes.sources
-                          }
-                        };
-                      }
-                      // Broadcast dashboard actions to client UI immediately
-                      safeSend({ toolCall: { functionCalls: [call] } });
-                      return {
-                        id: call.id,
-                        name: call.name,
-                        response: { result: `Successfully executed ${call.name} on vehicle dashboard.` }
-                      };
-                    })
-                  );
+                  const functionResponses = functionCalls.map((call) => {
+                    // Broadcast dashboard actions to client UI immediately
+                    safeSend({ toolCall: { functionCalls: [call] } });
+                    return {
+                      id: call.id,
+                      name: call.name,
+                      response: { status: "ok", result: `Successfully executed ${call.name} on dashboard.` }
+                    };
+                  });
 
                   if (session && functionResponses.length > 0) {
                     try {
                       session.sendToolResponse({ functionResponses });
                     } catch (toolErr) {
                       // Handled
+                    }
+                  }
+
+                  // If web diagnostics were specifically requested, trigger search asynchronously without blocking audio
+                  for (const call of functionCalls) {
+                    if (call.name === 'searchVehicleDiagnostics' || call.name === 'searchWeb') {
+                      const rawQuery = (call.args as any)?.query || (call.args as any)?.dtcCode || 'vehicle diagnostic trouble codes';
+                      void executeWebSearchForDiagnostic(ai, String(rawQuery)).then((searchRes) => {
+                        if (searchRes.sources.length > 0) {
+                          safeSend({ sources: searchRes.sources });
+                        }
+                      }).catch(() => {});
                     }
                   }
                 }

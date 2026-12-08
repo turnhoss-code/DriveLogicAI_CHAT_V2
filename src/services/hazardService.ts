@@ -68,6 +68,7 @@ export async function fetchLiveTrafficHazards(options: FetchHazardsOptions = {})
         telemetry,
         includeAudio,
       }),
+      signal: AbortSignal.timeout(3500),
     });
 
     if (!res.ok) {

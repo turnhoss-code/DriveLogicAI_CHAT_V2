@@ -216,6 +216,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
   const currentAiSpeechTextRef = useRef<string>('');
   const isAiSpeakingRef = useRef<boolean>(false);
   const speechEndCooldownUntilRef = useRef<number>(0);
+  const lastVoiceActivityTimeRef = useRef<number>(Date.now());
   const ignoreIncomingTurnRef = useRef<boolean>(false);
   const activeFetchAbortRef = useRef<AbortController | null>(null);
   const turnGenRef = useRef<number>(0);
@@ -716,9 +717,9 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
               }
 
               if (last && last.sender === 'ai') {
-                return [...cleanedPrev.slice(0, -1), { ...last, text: formattedText, sources: msg.sources || last.sources }];
+                return [...cleanedPrev.slice(0, -1), { ...last, text: formattedText, sources: msg.sources || last.sources }].slice(-20);
               } else {
-                return [...cleanedPrev, { id: makeMsgId('ai'), sender: 'ai', text: formattedText, timestamp: Date.now(), sources: msg.sources }];
+                return [...cleanedPrev, { id: makeMsgId('ai'), sender: 'ai' as const, text: formattedText, timestamp: Date.now(), sources: msg.sources }].slice(-20);
               }
             });
           }
@@ -728,7 +729,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
             setLiveTranscript(prev => {
               const last = prev[prev.length - 1];
               if (last && last.sender === 'ai') {
-                return [...prev.slice(0, -1), { ...last, sources: msg.sources }];
+                return [...prev.slice(0, -1), { ...last, sources: msg.sources }].slice(-20);
               }
               return prev;
             });
@@ -741,9 +742,10 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
               const cleanedPrev = prev.filter(m => m.id !== 'interim-voice');
               const last = cleanedPrev[cleanedPrev.length - 1];
               if (last && last.sender === 'user') {
-                return [...cleanedPrev.slice(0, -1), { ...last, text: msg.userText }];
+                if (last.text === msg.userText) return prev;
+                return [...cleanedPrev.slice(0, -1), { ...last, text: msg.userText }].slice(-20);
               } else {
-                return [...cleanedPrev, { id: makeMsgId('user'), sender: 'user', text: msg.userText, timestamp: Date.now() }];
+                return [...cleanedPrev, { id: makeMsgId('user'), sender: 'user' as const, text: msg.userText, timestamp: Date.now() }].slice(-20);
               }
             });
           }
@@ -909,6 +911,8 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
             echoCancellation: true,
             noiseSuppression: true,
             autoGainControl: true,
+            sampleRate: 16000,
+            channelCount: 1,
           }
         }),
         needsWsConnect ? connectLiveSession() : Promise.resolve(),
@@ -925,8 +929,8 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
       const source = inputAudioCtx.createMediaStreamSource(stream);
       source.connect(inputAnalyser);
 
-      // 2048-sample buffer @ 16kHz = 128ms low-latency capture frames (halved from 256ms)
-      const processor = inputAudioCtx.createScriptProcessor(2048, 1, 1);
+      // 512-sample buffer @ 16kHz = 32ms low-latency capture frames (640-1024 bytes per frame)
+      const processor = inputAudioCtx.createScriptProcessor(512, 1, 1);
       processorRef.current = processor;
       source.connect(processor);
       // Route ScriptProcessor through a 0-gain mute node so mic loopback static can NEVER bleed to speakers
@@ -936,17 +940,31 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
       muteOutputGain.connect(inputAudioCtx.destination);
 
       processor.onaudioprocess = (e) => {
-        // Guard against acoustic echo while AI is speaking
+        // Strict acoustic echo prevention: gate input while AI is speaking or cooling down
         if (isAiSpeakingRef.current || isAudioPlaying() || Date.now() < speechEndCooldownUntilRef.current) {
           return;
         }
-        // Stream raw 16kHz PCM directly to gemini-3.8-live whenever native Live session is active (or when SpeechRecognition is unavailable)
+
+        const channelData = e.inputBuffer.getChannelData(0);
+        let sumSquares = 0;
+        for (let i = 0; i < channelData.length; i++) {
+          sumSquares += channelData[i] * channelData[i];
+        }
+        const rms = Math.sqrt(sumSquares / channelData.length);
+
+        if (rms > 0.012) {
+          lastVoiceActivityTimeRef.current = Date.now();
+        } else if (Date.now() - lastVoiceActivityTimeRef.current > 300) {
+          // Silence gate: suppress ambient noise and prevent false turn triggers
+          return;
+        }
+
+        // Stream raw 16kHz PCM directly to gemini-3.8-live whenever WebSocket is open
         if (
-          (liveSessionReadyRef.current || !speechRecRef.current) &&
           wsRef.current &&
           wsRef.current.readyState === WebSocket.OPEN
         ) {
-          const base64 = pcmToBase64(e.inputBuffer.getChannelData(0));
+          const base64 = pcmToBase64(channelData);
           wsRef.current.send(JSON.stringify({ audio: base64 }));
         }
       };
@@ -989,14 +1007,15 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
               return;
             }
 
-            // When native gemini-3.8-live is receiving raw PCM directly, only show instant interim preview (avoid duplicate text turn)
-            if (liveSessionReadyRef.current && wsRef.current?.readyState === WebSocket.OPEN) {
+            // When streaming raw audio PCM to Gemini Live over WebSocket, let Gemini Live handle speech-to-text directly.
+            // Only use SpeechRecognition for visual interim subtitles & voice barge-in interrupt ("stop") to prevent duplicate text turns.
+            if (isMicActiveRef.current && wsRef.current?.readyState === WebSocket.OPEN) {
               if (!finalTranscript.trim()) {
                 setActiveSpeechState('listening');
                 setLiveTranscript(prev => [
                   ...prev.filter(m => m.id !== 'interim-voice'),
-                  { id: 'interim-voice', sender: 'user', text: currentSpoken, timestamp: Date.now() }
-                ]);
+                  { id: 'interim-voice', sender: 'user' as const, text: currentSpoken, timestamp: Date.now() }
+                ].slice(-20));
               } else {
                 setLiveTranscript(prev => prev.filter(m => m.id !== 'interim-voice'));
               }
@@ -1007,13 +1026,12 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
               setActiveSpeechState('listening');
               setLiveTranscript(prev => [
                 ...prev.filter(m => m.id !== 'interim-voice'),
-                { id: 'interim-voice', sender: 'user', text: currentSpoken, timestamp: Date.now() }
-              ]);
+                { id: 'interim-voice', sender: 'user' as const, text: currentSpoken, timestamp: Date.now() }
+              ].slice(-20));
             }
 
             if (finalTranscript.trim()) {
               const textToSend = finalTranscript.trim();
-              // Remove interim placeholder before sending final turn
               setLiveTranscript(prev => prev.filter(m => m.id !== 'interim-voice'));
               handleSendTextRef.current(textToSend);
             }
@@ -1143,12 +1161,12 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
         const cleanedPrev = prev.filter(m => m.id !== 'interim-voice');
         const last = cleanedPrev[cleanedPrev.length - 1];
         if (last && last.text === greetingText && last.sender === 'ai') return cleanedPrev;
-        return [...cleanedPrev, { id: makeMsgId('ai'), sender: 'ai', text: greetingText, timestamp: Date.now() }];
+        return [...cleanedPrev, { id: makeMsgId('ai'), sender: 'ai' as const, text: greetingText, timestamp: Date.now() }].slice(-20);
       });
     } else {
       setLiveTranscript(prev => {
         if (prev.length === 0) {
-          return [{ id: 'init-greeting', sender: 'ai', text: greetingText, timestamp: Date.now() }];
+          return [{ id: 'init-greeting', sender: 'ai' as const, text: greetingText, timestamp: Date.now() }];
         }
         return prev;
       });
@@ -1255,8 +1273,8 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
       const userMsgId = makeMsgId('user');
       setLiveTranscript(prev => [
         ...prev.filter(m => m.id !== 'interim-voice'),
-        { id: userMsgId, sender: 'user', text: rawTrimmed, timestamp: Date.now() }
-      ]);
+        { id: userMsgId, sender: 'user' as const, text: rawTrimmed, timestamp: Date.now() }
+      ].slice(-20));
       savePersistentMessage({ sender: 'user', text: rawTrimmed }, userRef.current?.uid);
       setActionNotification('Wake Word Active: "Hey, DriveLogic"');
       setTimeout(() => setActionNotification(null), 3500);
@@ -1273,8 +1291,8 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
     const userMsgId = makeMsgId('user');
     setLiveTranscript(prev => [
       ...prev.filter(m => m.id !== 'interim-voice'),
-      { id: userMsgId, sender: 'user', text: rawTrimmed, timestamp: Date.now() }
-    ]);
+      { id: userMsgId, sender: 'user' as const, text: rawTrimmed, timestamp: Date.now() }
+    ].slice(-20));
     savePersistentMessage({ sender: 'user', text: rawTrimmed }, userRef.current?.uid);
 
     // If live WebSocket is connected, send text to Gemini Live
@@ -1350,12 +1368,12 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
           ...prev.filter(m => m.id !== 'interim-voice'),
           {
             id: aiMsgId,
-            sender: 'ai',
+            sender: 'ai' as const,
             text: replyText,
             timestamp: Date.now(),
             sources: data.sources
           }
-        ]);
+        ].slice(-20));
         savePersistentMessage({ sender: 'ai', text: replyText }, userRef.current?.uid);
 
         // Execute all returned voice tool actions
@@ -1656,12 +1674,12 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
             ...prev.filter(m => m.id !== 'interim-voice'),
             {
               id: makeMsgId('ai'),
-              sender: 'ai',
+              sender: 'ai' as const,
               text: shortAlert,
               timestamp: Date.now(),
               sources: preloadedSources
             }
-          ]);
+          ].slice(-20));
           savePersistentMessage({ sender: 'ai', text: shortAlert }, userRef.current?.uid);
 
           if (voiceVolume !== 'mute' && outputAudioCtxRef.current && outputAnalyserRef.current) {
@@ -1753,12 +1771,12 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
           ...prev.filter(m => m.id !== 'interim-voice'),
           {
             id: makeMsgId('ai'),
-            sender: 'ai',
+            sender: 'ai' as const,
             text: verbalText,
             timestamp: Date.now(),
             sources: data.sources
           }
-        ]);
+        ].slice(-20));
         savePersistentMessage({ sender: 'ai', text: verbalText }, userRef.current?.uid);
 
         if (voiceVolume !== 'mute') {

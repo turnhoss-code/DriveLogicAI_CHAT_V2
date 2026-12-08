@@ -101,6 +101,7 @@ export default function App() {
   const lastKnownCoordsRef = useRef<{ lat: number; lng: number }>({ lat: 42.0987, lng: -75.9180 });
   const gravityRef = useRef<{ x: number; y: number; z: number }>({ x: 0, y: 0, z: 9.81 });
   const lastDamageLogTimeRef = useRef<number>(0);
+  const motionBufferRef = useRef<SensorPoint[]>([]);
   const [navigation, setNavigation] = useState<NavigationState>({
     from: 'Binghamton, NY',
     to: '',
@@ -640,7 +641,9 @@ export default function App() {
             }
 
             if (addedDistance > 0) {
-              setTotalMileage(prev => prev + addedDistance);
+              setTimeout(() => {
+                setTotalMileage(prev => prev + addedDistance);
+              }, 0);
             }
 
             return {
@@ -849,20 +852,15 @@ export default function App() {
         totalRot = Math.sqrt((rot.alpha || 0) ** 2 + (rot.beta || 0) ** 2 + (rot.gamma || 0) ** 2);
       }
 
-      setSensorHistory(prev => {
-        const newHistory = [
-          ...prev,
-          {
-            accel: Number(dynamicG.toFixed(3)),
-            gyro: totalRot,
-            vibrationRms,
-            x: dynamicX,
-            y: dynamicY,
-            z: dynamicZ,
-            timestamp: Date.now()
-          }
-        ];
-        return newHistory.slice(-120);
+      // Push to ref buffer without triggering immediate React state re-render
+      motionBufferRef.current.push({
+        accel: Number(dynamicG.toFixed(3)),
+        gyro: totalRot,
+        vibrationRms,
+        x: dynamicX,
+        y: dynamicY,
+        z: dynamicZ,
+        timestamp: Date.now()
       });
 
       // Automatically log geo-tagged vibration damage point when dynamic G exceeds road shock threshold
@@ -881,6 +879,15 @@ export default function App() {
       }
     };
 
+    // 10Hz (100ms) buffer flush eliminates mobile WebView UI thread thrashing
+    const flushInterval = setInterval(() => {
+      if (motionBufferRef.current.length > 0) {
+        const buffered = motionBufferRef.current;
+        motionBufferRef.current = [];
+        setSensorHistory(prev => [...prev, ...buffered].slice(-120));
+      }
+    }, 100);
+
     if (window.DeviceMotionEvent) {
       if (typeof (DeviceMotionEvent as any).requestPermission === 'function') {
         (DeviceMotionEvent as any).requestPermission()
@@ -896,6 +903,7 @@ export default function App() {
     }
 
     return () => {
+      clearInterval(flushInterval);
       window.removeEventListener('devicemotion', handleMotion);
     };
   }, [isSimulation, isRecording, obdData.speed, damageScore]);
