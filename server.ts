@@ -5,6 +5,7 @@ import path from "path";
 import { createServer as createViteServer } from "vite";
 import { WebSocketServer, WebSocket } from "ws";
 import { GoogleGenAI, LiveServerMessage, Modality, ThinkingLevel, Type } from "@google/genai";
+import { Cobra } from "@picovoice/cobra-node";
 import dotenv from "dotenv";
 dotenv.config({ override: true });
 
@@ -2371,6 +2372,170 @@ Include 6 to 7 distinct hazards covering at least: 1 'dispatch_911', 1 'crime_ra
       }
     };
 
+    // Per-connection Picovoice Cobra Voice Activity Detection (16kHz, 512-sample Int16 frames)
+    const createVadProcessor = () => {
+      let cobra: Cobra | null = null;
+      let engine: 'cobra' | 'rms-fallback' = 'rms-fallback';
+      let frameLength = 512;
+      const accessKey = process.env.PICOVOICE_ACCESS_KEY?.trim();
+
+      if (accessKey) {
+        try {
+          cobra = new Cobra(accessKey);
+          frameLength = cobra.frameLength || 512;
+          engine = 'cobra';
+        } catch (err: any) {
+          console.warn('[Cobra VAD] Initialization fallback to RMS:', err?.message || 'Cobra init error');
+          if (cobra) {
+            try { cobra.release(); } catch {}
+            cobra = null;
+          }
+          engine = 'rms-fallback';
+        }
+      }
+
+      let residualSamples = new Int16Array(0);
+      const preRollFrames: string[] = [];
+      const MAX_PREROLL_FRAMES = 4; // ~128ms pre-speech lookback
+      const SPEECH_ONSET_PROB = 0.45;
+      const SPEECH_CONTINUE_PROB = 0.32;
+      const HANGOVER_MS = 400;
+      let isSpeechActive = false;
+      let lastSpeechTimestamp = 0;
+      let lastVadEmitAt = 0;
+      let released = false;
+
+      const computeRmsProbability = (frame: Int16Array): number => {
+        let sumSquares = 0;
+        for (let i = 0; i < frame.length; i++) {
+          const norm = frame[i] / 32768;
+          sumSquares += norm * norm;
+        }
+        const rms = Math.sqrt(sumSquares / frame.length);
+        return Math.min(1, rms / 0.035);
+      };
+
+      const frameToBase64 = (frame: Int16Array): string => {
+        const buf = Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength);
+        return buf.toString('base64');
+      };
+
+      const reset = () => {
+        residualSamples = new Int16Array(0);
+        preRollFrames.length = 0;
+        isSpeechActive = false;
+        lastSpeechTimestamp = 0;
+      };
+
+      const processBase64Audio = (base64Audio: string): string[] => {
+        if (released || typeof base64Audio !== 'string' || base64Audio.length === 0 || base64Audio.length > 65536) {
+          return [];
+        }
+        let rawBuf: Buffer;
+        try {
+          rawBuf = Buffer.from(base64Audio, 'base64');
+        } catch {
+          return [];
+        }
+        const sampleCount = Math.floor(rawBuf.byteLength / 2);
+        if (sampleCount <= 0) return [];
+
+        let incomingSamples: Int16Array;
+        if (rawBuf.byteOffset % 2 === 0) {
+          incomingSamples = new Int16Array(rawBuf.buffer, rawBuf.byteOffset, sampleCount);
+        } else {
+          const aligned = Buffer.allocUnsafe(sampleCount * 2);
+          rawBuf.copy(aligned, 0, 0, sampleCount * 2);
+          incomingSamples = new Int16Array(aligned.buffer, aligned.byteOffset, sampleCount);
+        }
+
+        const combined = new Int16Array(residualSamples.length + incomingSamples.length);
+        combined.set(residualSamples, 0);
+        combined.set(incomingSamples, residualSamples.length);
+
+        const framesToForward: string[] = [];
+        let offset = 0;
+        const now = Date.now();
+
+        while (offset + frameLength <= combined.length) {
+          const frame = combined.subarray(offset, offset + frameLength);
+          offset += frameLength;
+
+          let voiceProbability = 0;
+          if (cobra && engine === 'cobra') {
+            try {
+              voiceProbability = cobra.process(frame);
+            } catch {
+              voiceProbability = computeRmsProbability(frame);
+            }
+          } else {
+            voiceProbability = computeRmsProbability(frame);
+          }
+
+          const frameB64 = frameToBase64(frame);
+          const threshold = isSpeechActive ? SPEECH_CONTINUE_PROB : SPEECH_ONSET_PROB;
+          const frameVoiced = voiceProbability >= threshold;
+
+          if (frameVoiced) {
+            lastSpeechTimestamp = now;
+          }
+          const nextSpeechActive = frameVoiced || (isSpeechActive && now - lastSpeechTimestamp <= HANGOVER_MS);
+
+          if (nextSpeechActive && !isSpeechActive) {
+            // Flush pre-speech lookback frames so word onsets are never clipped
+            while (preRollFrames.length > 0) {
+              const preFrame = preRollFrames.shift();
+              if (preFrame) framesToForward.push(preFrame);
+            }
+          }
+
+          if (nextSpeechActive) {
+            framesToForward.push(frameB64);
+          } else {
+            preRollFrames.push(frameB64);
+            if (preRollFrames.length > MAX_PREROLL_FRAMES) {
+              preRollFrames.shift();
+            }
+          }
+
+          if (nextSpeechActive !== isSpeechActive || (nextSpeechActive && now - lastVadEmitAt >= 125)) {
+            isSpeechActive = nextSpeechActive;
+            lastVadEmitAt = now;
+            safeSend({
+              vad: {
+                isSpeech: isSpeechActive,
+                probability: Number(voiceProbability.toFixed(2)),
+                engine,
+              },
+            });
+          } else {
+            isSpeechActive = nextSpeechActive;
+          }
+        }
+
+        residualSamples = offset < combined.length ? combined.slice(offset) : new Int16Array(0);
+        return framesToForward;
+      };
+
+      const release = () => {
+        if (released) return;
+        released = true;
+        reset();
+        if (cobra) {
+          try {
+            cobra.release();
+          } catch {
+            // Handled
+          }
+          cobra = null;
+        }
+      };
+
+      return { engine, frameLength, processBase64Audio, reset, release };
+    };
+
+    const vadProcessor = createVadProcessor();
+
     const buildSystemInstruction = (initData?: any) => {
       const vehicle = initData?.vehicleModel || "2023 Toyota Camry";
       const telemetry = initData?.telemetry ? JSON.stringify(initData.telemetry) : "Nominal";
@@ -2739,7 +2904,7 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
           }
         }
 
-        safeSend({ ready: true, status: 'live-connected', voice: `Eclipse (${voiceName})` });
+        safeSend({ ready: true, status: 'live-connected', voice: `Eclipse (${voiceName})`, vadEngine: vadProcessor.engine });
 
         while (messageQueue.length > 0) {
           const item = messageQueue.shift();
@@ -2747,7 +2912,7 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
         }
       } catch (err: any) {
         session = null;
-        safeSend({ ready: true, status: 'copilot-ready', note: 'Connected in high-speed DriveLogic mode', voice: 'Eclipse (Kore)' });
+        safeSend({ ready: true, status: 'copilot-ready', note: 'Connected in high-speed DriveLogic mode', voice: 'Eclipse (Kore)', vadEngine: vadProcessor.engine });
         while (messageQueue.length > 0) {
           const item = messageQueue.shift();
           handleClientMessage(item);
@@ -2764,6 +2929,7 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
           isInterrupted = true;
           pendingTextForTurn = null;
           turnHasReplied = false;
+          vadProcessor.reset();
           if (pendingResponseTimeout) {
             clearTimeout(pendingResponseTimeout);
             pendingResponseTimeout = null;
@@ -2797,11 +2963,14 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
           if (isInterrupted) {
             isInterrupted = false;
           }
-          if (session) {
+          const voicedFrames = vadProcessor.processBase64Audio(parsed.audio);
+          if (session && voicedFrames.length > 0) {
             try {
-              session.sendRealtimeInput({
-                audio: { data: parsed.audio, mimeType: 'audio/pcm;rate=16000' },
-              });
+              for (const frameData of voicedFrames) {
+                session.sendRealtimeInput({
+                  audio: { data: frameData, mimeType: 'audio/pcm;rate=16000' },
+                });
+              }
             } catch (err: any) {
               session = null;
             }
@@ -2901,8 +3070,13 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
         if (parsed.type === 'init') {
           clientInitData = parsed;
           // Signal immediate readiness so text/greet turns never stall waiting for upstream live audio handshake
-          safeSend({ ready: true, status: 'copilot-ready', voice: 'Eclipse (Kore)' });
+          safeSend({ ready: true, status: 'copilot-ready', voice: 'Eclipse (Kore)', vadEngine: vadProcessor.engine });
           void setupSession(parsed);
+          return;
+        }
+
+        if (parsed.vadReset) {
+          vadProcessor.reset();
           return;
         }
 
@@ -2931,6 +3105,7 @@ Vehicle: ${vehicle} | Live Telemetry: ${telemetry}`;
     clientWs.on('close', () => {
       if (initTimeout) clearTimeout(initTimeout);
       if (pendingResponseTimeout) clearTimeout(pendingResponseTimeout);
+      vadProcessor.release();
       if (session) {
         const s = session;
         session = null;

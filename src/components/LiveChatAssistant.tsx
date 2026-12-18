@@ -217,6 +217,7 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
   const isAiSpeakingRef = useRef<boolean>(false);
   const speechEndCooldownUntilRef = useRef<number>(0);
   const lastVoiceActivityTimeRef = useRef<number>(Date.now());
+  const serverVadEngineRef = useRef<'cobra' | 'rms-fallback'>('rms-fallback');
   const ignoreIncomingTurnRef = useRef<boolean>(false);
   const activeFetchAbortRef = useRef<AbortController | null>(null);
   const turnGenRef = useRef<number>(0);
@@ -642,8 +643,21 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
           if (msg.ready) {
             setIsLive(true);
             liveSessionReadyRef.current = msg.status === 'live-connected';
+            if (msg.vadEngine === 'cobra' || msg.vadEngine === 'rms-fallback') {
+              serverVadEngineRef.current = msg.vadEngine;
+            }
             setError(null);
             setActiveSpeechState('idle');
+            return;
+          }
+
+          if (msg.vad) {
+            if (isMicActiveRef.current && !isAiSpeakingRef.current && !isAudioPlaying()) {
+              setActiveSpeechState(prev => {
+                if (prev === 'speaking' || prev === 'thinking') return prev;
+                return msg.vad.isSpeech ? 'listening' : 'idle';
+              });
+            }
             return;
           }
 
@@ -946,20 +960,24 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
         }
 
         const channelData = e.inputBuffer.getChannelData(0);
-        let sumSquares = 0;
-        for (let i = 0; i < channelData.length; i++) {
-          sumSquares += channelData[i] * channelData[i];
-        }
-        const rms = Math.sqrt(sumSquares / channelData.length);
 
-        if (rms > 0.012) {
-          lastVoiceActivityTimeRef.current = Date.now();
-        } else if (Date.now() - lastVoiceActivityTimeRef.current > 300) {
-          // Silence gate: suppress ambient noise and prevent false turn triggers
-          return;
+        // When Picovoice Cobra VAD is active on the server, stream continuous 512-sample 16kHz frames for neural VAD gating.
+        // Otherwise use local RMS silence gating to minimize bandwidth on fallback connections.
+        if (serverVadEngineRef.current !== 'cobra') {
+          let sumSquares = 0;
+          for (let i = 0; i < channelData.length; i++) {
+            sumSquares += channelData[i] * channelData[i];
+          }
+          const rms = Math.sqrt(sumSquares / channelData.length);
+
+          if (rms > 0.012) {
+            lastVoiceActivityTimeRef.current = Date.now();
+          } else if (Date.now() - lastVoiceActivityTimeRef.current > 300) {
+            return;
+          }
         }
 
-        // Stream raw 16kHz PCM directly to gemini-3.8-live whenever WebSocket is open
+        // Stream raw 512-sample 16kHz PCM directly to server (/live -> Cobra VAD -> gemini-3.8-live)
         if (
           wsRef.current &&
           wsRef.current.readyState === WebSocket.OPEN
@@ -1095,6 +1113,10 @@ const LiveChatAssistant = forwardRef<LiveChatAssistantHandle, LiveChatAssistantP
       processorRef.current.disconnect();
       processorRef.current = null;
     }
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ vadReset: true }));
+    }
+
     if (inputAudioCtxRef.current) {
       inputAudioCtxRef.current.close().catch(() => {});
       inputAudioCtxRef.current = null;
